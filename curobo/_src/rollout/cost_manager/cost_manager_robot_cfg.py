@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Dict, Optional
 
 # CuRobo
+from curobo._src.cost.cost_com_support_cfg import ComSupportCostCfg
 from curobo._src.cost.cost_cspace_cfg import CSpaceCostCfg
 from curobo._src.cost.cost_cspace_dist_cfg import CSpaceDistCostCfg
 from curobo._src.cost.cost_scene_collision_cfg import SceneCollisionCostCfg
@@ -69,6 +70,9 @@ class RobotCostManagerCfg:
     #: Projected world-frame tool speed limits. None disables tool velocity
     #: limits and avoids computing tool Jacobians.
     tool_velocity_limit_cfg: Optional[ToolVelocityLimitCostCfg] = None
+    #: 2D center-of-mass (CoM) support-region constraint. None disables CoM
+    #: balance penalties and avoids computing robot CoM in kinematics.
+    com_support_cfg: Optional[ComSupportCostCfg] = None
 
     def __post_init__(self):
         from .cost_manager_robot import RobotCostManager
@@ -95,6 +99,7 @@ class RobotCostManagerCfg:
             "tool_pose_cfg": ToolPoseCostCfg,
             "tool_relative_transform_cfg": ToolRelativeTransformCostCfg,
             "tool_velocity_limit_cfg": ToolVelocityLimitCostCfg,
+            "com_support_cfg": ComSupportCostCfg,
         }
         data = {}
         for k, cfg_class in cost_key_map.items():
@@ -110,6 +115,11 @@ class RobotCostManagerCfg:
     def requires_tool_jacobians(self) -> bool:
         """Return whether this manager needs tool Jacobians from kinematics."""
         return self.tool_velocity_limit_cfg is not None
+
+    @property
+    def requires_com(self) -> bool:
+        """Return whether this manager needs robot center of mass from kinematics."""
+        return self.com_support_cfg is not None
 
     def update_collision_activation_distance(self, distance: float):
         if self.scene_collision_cfg is not None:

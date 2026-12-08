@@ -60,6 +60,7 @@ class RobotStateTransition:
         self.robot_model = Kinematics(
             self.config.robot_config.kinematics,
             compute_jacobian=self.config.compute_jacobian,
+            compute_com=self.config.compute_com,
         )
         # update cspace to store joint names in the order given by robot model:
         self.num_dof = self.robot_model.get_dof()

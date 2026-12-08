@@ -15,6 +15,7 @@ import torch
 
 # CuRobo
 from curobo._src.cost.cost_base import BaseCost
+from curobo._src.cost.cost_com_support import ComSupportCost
 from curobo._src.cost.cost_cspace_dist import CSpaceDistCost
 from curobo._src.cost.cost_scene_collision import SceneCollisionCost
 from curobo._src.cost.cost_self_collision import SelfCollisionCost
@@ -218,6 +219,15 @@ class RobotCostManager:
             config.target_cspace_dist_cfg.initialize_from_transition_model(transition_model)
             self.register_cost("target_cspace_dist", CSpaceDistCost(config.target_cspace_dist_cfg))
 
+        # 2D Center-of-mass support region
+        if config.com_support_cfg is not None:
+            if not robot_model.compute_com:
+                log_and_raise(
+                    "ComSupportCost requires a transition model with compute_com=True"
+                )
+            config.com_support_cfg.initialize_from_transition_model(transition_model)
+            self.register_cost("com_support", ComSupportCost(config.com_support_cfg))
+
         self._initialized = True
         log_info(f"Initialized {len(self.costs)} costs for robot rollout")
 
@@ -359,6 +369,17 @@ class RobotCostManager:
                     )
                     cost_collection.add(cost_value, "scene_collision")
 
+        # 2D Center-of-mass support region
+        if self.has_cost("com_support"):
+            com_support_cost = self.get_cost("com_support")
+            if com_support_cost.enabled:
+                with self._stream_context("com_support"):
+                    cost_value = com_support_cost.forward(
+                        state.robot_com,
+                        tool_poses=state.tool_poses,
+                    )
+                    cost_collection.add(cost_value, "com_support")
+
         synchronize_cuda_streams(self._costs_events, self.device_cfg.device)
         return cost_collection
 
@@ -499,6 +520,28 @@ class RobotCostManager:
                 )
             if velocity_cost is not None:
                 velocity_cost.update_tool_velocity_limit_criteria(velocity_criteria)
+        if "com_support_bounds" in kwargs or "com_support_polygon" in kwargs or "com_support_center_weight" in kwargs:
+            com_cost = self.get_cost("com_support")
+            if com_cost is not None:
+                margin = kwargs.get("com_support_margin", None)
+                center = kwargs.get("com_support_center", None)
+                center_weight = kwargs.get("com_support_center_weight", None)
+                if "com_support_bounds" in kwargs:
+                    com_cost.update_support_bounds(
+                        kwargs["com_support_bounds"],
+                        margin=margin,
+                        center=center,
+                        center_weight=center_weight,
+                    )
+                elif "com_support_polygon" in kwargs:
+                    com_cost.update_support_polygon(
+                        kwargs["com_support_polygon"],
+                        margin=margin,
+                        center=center,
+                        center_weight=center_weight,
+                    )
+                elif center_weight is not None:
+                    com_cost.update_center_weight(center_weight)
         if "dt" in kwargs:
             self.update_dt(kwargs["dt"])
 

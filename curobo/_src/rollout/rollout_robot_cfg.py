@@ -96,6 +96,10 @@ class RobotRolloutCfg:
             getattr(manager_cfg, "requires_tool_jacobians", False)
             for manager_cfg in self.get_cost_manager_configs()
         )
+        requires_com = any(
+            getattr(manager_cfg, "requires_com", False)
+            for manager_cfg in self.get_cost_manager_configs()
+        )
         if self.transition_model_cfg is None:
             return
         if requires_tool_jacobians and self.transition_model_cfg.teleport_mode:
@@ -110,6 +114,14 @@ class RobotRolloutCfg:
                 self.transition_model_cfg.compute_jacobian,
             )
             or requires_tool_jacobians
+        )
+        self.transition_model_cfg.compute_com = (
+            getattr(
+                self.transition_model_cfg,
+                "_compute_com_requested",
+                self.transition_model_cfg.compute_com,
+            )
+            or requires_com
         )
 
     @classmethod

@@ -8,6 +8,7 @@ This module provides :class:`RobotBuilder` for creating cuRobo robot configurati
 with collision spheres and optimized self-collision matrices.
 """
 
+import copy
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -608,6 +609,7 @@ class RobotBuilder:
             mesh_link_names=collision_link_names,
             self_collision_buffer=self._self_collision_buffer,
             self_collision_ignore=self._self_collision_ignore,
+            cspace=copy.deepcopy(self._cspace_config) if self._cspace_config is not None else None,
             device_cfg=self.device_cfg,
         )
 

@@ -95,6 +95,12 @@ class RobotState(State):
         return self.cuda_robot_model_state.tool_jacobians
 
     @property
+    def robot_com(self) -> Optional[torch.Tensor]:
+        if self.cuda_robot_model_state is None:
+            return None
+        return self.cuda_robot_model_state.robot_com
+
+    @property
     def tool_frames(self) -> List[str]:
         if self.tool_poses is not None:
             return self.tool_poses.tool_frames

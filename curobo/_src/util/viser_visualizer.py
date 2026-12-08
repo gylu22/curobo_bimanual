@@ -208,7 +208,25 @@ class ViserVisualizer:
         if viser_set != js_set:
             missing_from_js = viser_set - js_set
             if missing_from_js:
-                joint_state = self._kinematics.get_full_js(joint_state)
+                lock_names = (
+                    set(self._kinematics.lock_jointstate.joint_names)
+                    if self._kinematics.lock_jointstate is not None
+                    else set()
+                )
+                if lock_names and not lock_names.issubset(js_set):
+                    joint_state = self._kinematics.get_full_js(joint_state)
+                # Pad actuated URDF joints omitted from the pruned kinematic tree with 0.0
+                still_missing = [
+                    j for j in self._viser_joint_names if j not in joint_state.joint_names
+                ]
+                if still_missing:
+                    zeros = torch.zeros(
+                        len(still_missing),
+                        dtype=joint_state.position.dtype,
+                        device=joint_state.position.device,
+                    )
+                    pad_js = JointState.from_position(zeros, joint_names=still_missing)
+                    joint_state = joint_state.append_joints(pad_js)
 
         if self._visualize_robot_spheres:
             self.update_robot_spheres(joint_state)

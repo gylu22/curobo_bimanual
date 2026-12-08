@@ -166,3 +166,4 @@ docker/pkgs/*
 *.svg
 *.SVG
 !docs/images/*.svg
+custom

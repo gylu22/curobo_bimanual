@@ -75,6 +75,8 @@ class RobotStateTransitionCfg:
     interpolation_steps: int = 1
     compute_jacobian: bool = False
     _compute_jacobian_requested: bool = field(init=False, repr=False)
+    compute_com: bool = False
+    _compute_com_requested: bool = field(init=False, repr=False)
     class_type: Type[RobotStateTransition] = RobotStateTransition
     #: Compute torques when robot dynamics are available, without copying robot parameters.
     compute_inverse_dynamics: bool = True
@@ -114,6 +116,7 @@ class RobotStateTransitionCfg:
 
     def __post_init__(self):
         self._compute_jacobian_requested = self.compute_jacobian
+        self._compute_com_requested = self.compute_com
         if self.control_space in ControlSpace.bspline_types():
             if self.interpolation_steps < 1:
                 log_and_raise("interpolation_steps needs to be greater than 0")
