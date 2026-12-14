@@ -292,8 +292,11 @@ class BatchMotionPlanner:
     ) -> Optional[TrajOptSolverResult]:
         """Plan rest-to-rest Cartesian paths, with meter/radian tolerance pairs.
 
-        All problems share a target count and mode. Successful batch rows are
-        retained across attempts; the geometric spline keeps its configured control count.
+        All problems share a target count and mode. ``waypoints.tool_frames`` may be
+        any non-empty subset of the planner's configured ``tool_frames``; omitted
+        frames remain unconstrained without recapturing CUDA graphs. Successful batch
+        rows are retained across attempts; the geometric spline keeps its configured
+        control count.
         Up to 256 targets are accepted when they fit the native reference intervals.
         ``track_orientation=False`` ignores waypoint rotations, including the goal.
         ``outer_iterations`` caps initial solve/check passes (default four), with 50

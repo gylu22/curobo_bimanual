@@ -591,3 +591,137 @@ def test_configured_spline_waypoints_and_dense_validation(num_knots: int, count:
         assert planner.last_graph_calls > 0
     finally:
         planner.destroy()
+
+
+def test_subset_tool_frame_waypoints_leave_other_arm_free_and_reuse_graph(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Dual-arm planner tracks a single requested arm while leaving the other free without recapture."""
+    config = MotionPlannerCfg.create(
+        robot="dual_ur10e.yml",
+        num_knots=16,
+        num_ik_seeds=16,
+        num_trajopt_seeds=2,
+        use_cuda_graph=True,
+    )
+    planner = MotionPlanner(config)
+    try:
+        assert len(planner.tool_frames) == 2
+        frame_a, frame_b = planner.tool_frames
+        start = planner.default_joint_state.clone()
+        if start.position.ndim == 1:
+            start = JointState.from_position(start.position[None], joint_names=planner.joint_names)
+
+        # Build reachable 2-step waypoints moving both arms cleanly
+        target_q = start.position.repeat(2, 1)
+        dof = target_q.shape[-1]
+        target_q[0, 0] += 0.08
+        target_q[1, 0] += 0.16
+        target_q[0, dof // 2] -= 0.08
+        target_q[1, dof // 2] -= 0.16
+        poses = planner.compute_kinematics(
+            JointState.from_position(target_q, joint_names=planner.joint_names)
+        ).tool_poses
+        full_waypoints = GoalToolPose(
+            poses.tool_frames,
+            poses.position.reshape(1, 2, poses.num_links, 1, 3),
+            poses.quaternion.reshape(1, 2, poses.num_links, 1, 4),
+        )
+        idx_a = poses.tool_frames.index(frame_a)
+        idx_b = poses.tool_frames.index(frame_b)
+        only_a = GoalToolPose(
+            [frame_a],
+            full_waypoints.position[:, :, idx_a : idx_a + 1].contiguous(),
+            full_waypoints.quaternion[:, :, idx_a : idx_a + 1].contiguous(),
+        )
+        only_b = GoalToolPose(
+            [frame_b],
+            full_waypoints.position[:, :, idx_b : idx_b + 1].contiguous(),
+            full_waypoints.quaternion[:, :, idx_b : idx_b + 1].contiguous(),
+        )
+
+        # Snapshot original IK/TrajOpt criteria to verify complete restoration after subset calls
+        ik_pose_costs = [
+            cost
+            for rollout in planner.ik_solver.get_all_rollout_instances()
+            for cost in rollout.get_cost_component_by_name("tool_pose")
+            if cost is not None
+        ]
+        orig_ik_proj = [
+            c._stacked_tool_pose_criteria.terminal_position_projector.clone()
+            for c in ik_pose_costs
+        ]
+        orig_jac_scale = (
+            planner.ik_solver.seed_ik_solver.error_calculator._pose_jacobian_row_scale.clone()
+            if planner.ik_solver.seed_ik_solver is not None
+            else None
+        )
+
+        # 1) Single-arm waypoints for frame_a (warms up captured graphs)
+        res_a = planner.plan_pose_waypoints(
+            only_a,
+            start,
+            path_tolerance=(0.02, 0.1),
+            final_tolerance=(0.01, 0.05),
+            max_attempts=2,
+            finetune_attempts=0,
+        )
+        assert res_a is not None and res_a.success.all()
+        assert float(res_a.path_position_error[..., idx_a].max()) <= 0.02
+        assert float(res_a.path_position_error[..., idx_b].max()) == 0.0
+        assert float(res_a.path_rotation_error[..., idx_b].max()) == 0.0
+
+        # Verify IK criteria and seed Jacobian scales were restored in-place
+        for cost, expected in zip(ik_pose_costs, orig_ik_proj):
+            torch.testing.assert_close(
+                cost._stacked_tool_pose_criteria.terminal_position_projector, expected
+            )
+        if orig_jac_scale is not None:
+            torch.testing.assert_close(
+                planner.ik_solver.seed_ik_solver.error_calculator._pose_jacobian_row_scale,
+                orig_jac_scale,
+            )
+
+        # 2) Switching tracked frames (other arm, both arms, position-only) must not recapture graphs
+        def unexpected_capture(executor: GraphExecutor, inputs: tuple) -> None:
+            pytest.fail("Switching tracked tool_frames recaptured CUDA graphs")
+
+        monkeypatch.setattr(GraphExecutor, "_initialize_cuda_graph", unexpected_capture)
+
+        res_b = planner.plan_pose_waypoints(
+            only_b,
+            start,
+            path_tolerance=(0.02, 0.1),
+            final_tolerance=(0.01, 0.05),
+            max_attempts=2,
+            finetune_attempts=0,
+        )
+        assert res_b is not None and res_b.success.all()
+        assert float(res_b.path_position_error[..., idx_b].max()) <= 0.02
+        assert float(res_b.path_position_error[..., idx_a].max()) == 0.0
+
+        res_both = planner.plan_pose_waypoints(
+            full_waypoints,
+            start,
+            path_tolerance=(0.02, 0.1),
+            final_tolerance=(0.01, 0.05),
+            max_attempts=2,
+            finetune_attempts=0,
+        )
+        assert res_both is not None and res_both.success.all()
+        assert float(res_both.path_position_error.max()) <= 0.02
+        assert float(res_both.path_rotation_error.max()) <= 0.1
+
+        res_pos_only = planner.plan_pose_waypoints(
+            only_a,
+            start,
+            track_orientation=False,
+            path_tolerance=(0.02, 0.01),
+            final_tolerance=(0.01, 0.01),
+            max_attempts=2,
+            finetune_attempts=0,
+        )
+        assert res_pos_only is not None and res_pos_only.success.all()
+        assert float(res_pos_only.path_position_error[..., idx_a].max()) <= 0.02
+    finally:
+        planner.destroy()

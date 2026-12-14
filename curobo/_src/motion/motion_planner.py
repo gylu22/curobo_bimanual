@@ -459,12 +459,17 @@ def _prepare_waypoint_problem(
 
 
 @contextmanager
-def _waypoint_ik_orientation(
+def _waypoint_ik_criteria(
     planner: Union[MotionPlanner, BatchMotionPlanner],
     track_orientation: bool,
+    tracked_tool_frames: List[str],
 ) -> Iterator[None]:
-    """Temporarily disable terminal IK rotations, including LM seeds, without recapture."""
-    if track_orientation:
+    """Temporarily mask untracked frames and optional rotations in terminal IK without recapture."""
+    tracked_set = set(tracked_tool_frames)
+    all_tracked = len(tracked_set) == len(planner.tool_frames) and tracked_set == set(
+        planner.tool_frames
+    )
+    if track_orientation and all_tracked:
         yield
         return
     costs = []
@@ -476,17 +481,51 @@ def _waypoint_ik_orientation(
     if seed_solver is not None:
         costs.append(seed_solver.error_calculator.pose_cost)
     saved = []
+    saved_jac_scale = None
     try:
         for cost in costs:
-            scale = cost._stacked_tool_pose_criteria.terminal_rotation_axis_scale
-            saved.append((cost, scale.clone()))
-            scale.zero_()
+            criteria = cost._stacked_tool_pose_criteria
+            saved.append(
+                (
+                    cost,
+                    criteria.terminal_position_projector.clone(),
+                    criteria.terminal_rotation_projector.clone(),
+                    criteria.terminal_rotation_axis_scale.clone(),
+                    criteria.enforce_terminal_tolerance.clone(),
+                )
+            )
+            if not all_tracked:
+                inactive = torch.tensor(
+                    [frame not in tracked_set for frame in cost.tool_frames],
+                    device=criteria.terminal_position_projector.device,
+                    dtype=torch.bool,
+                )
+                criteria.terminal_position_projector[inactive] = 0.0
+                criteria.terminal_rotation_projector[inactive] = 0.0
+                criteria.enforce_terminal_tolerance[inactive] = 0.0
+            if not track_orientation:
+                criteria.terminal_rotation_axis_scale.zero_()
             cost._refresh_pose_metric_buffers()
+        if seed_solver is not None and not all_tracked:
+            error_calc = seed_solver.error_calculator
+            saved_jac_scale = error_calc._pose_jacobian_row_scale.clone()
+            row_mask = torch.tensor(
+                [frame in tracked_set for frame in error_calc.pose_cost.tool_frames],
+                device=saved_jac_scale.device,
+                dtype=saved_jac_scale.dtype,
+            ).repeat_interleave(6)
+            error_calc._pose_jacobian_row_scale.mul_(row_mask.view(1, -1, 1))
         yield
     finally:
-        for cost, scale in saved:
-            cost._stacked_tool_pose_criteria.terminal_rotation_axis_scale.copy_(scale)
+        for cost, pos_proj, rot_proj, rot_scale, enforce_term in saved:
+            criteria = cost._stacked_tool_pose_criteria
+            criteria.terminal_position_projector.copy_(pos_proj)
+            criteria.terminal_rotation_projector.copy_(rot_proj)
+            criteria.terminal_rotation_axis_scale.copy_(rot_scale)
+            criteria.enforce_terminal_tolerance.copy_(enforce_term)
             cost._refresh_pose_metric_buffers()
+        if saved_jac_scale is not None and seed_solver is not None:
+            seed_solver.error_calculator._pose_jacobian_row_scale.copy_(saved_jac_scale)
 
 
 def _initial_iteration_budget(solver: TrajOptSolver, outer_iterations: int) -> int:
@@ -519,6 +558,13 @@ def _plan_pose_waypoints(
     if max_attempts < 1 or not planner.config.enable_trajopt:
         log_and_raise("waypoint planning requires positive max_attempts and enabled TrajOpt")
     state, reference = _prepare_waypoint_problem(planner, waypoints, current_state)
+    tracked_tool_frames = waypoints.tool_frames.copy()
+    tracked_set = set(tracked_tool_frames)
+    tracked_mask = torch.tensor(
+        [frame in tracked_set for frame in reference.tool_frames],
+        device=state.position.device,
+        dtype=torch.bool,
+    )
     terminal = GoalToolPose(
         reference.tool_frames,
         reference.position[:, -1:].contiguous(),
@@ -530,7 +576,7 @@ def _plan_pose_waypoints(
     solved = torch.zeros(batch, device=state.position.device, dtype=torch.bool)
     total_time = 0.0
     for _ in range(max_attempts):
-        with _waypoint_ik_orientation(planner, track_orientation):
+        with _waypoint_ik_criteria(planner, track_orientation, tracked_tool_frames):
             ik = planner.ik_solver.solve_pose(terminal, current_state=state, return_seeds=seeds)
         total_time += ik.total_time
         poses = planner.compute_kinematics(
@@ -545,9 +591,9 @@ def _plan_pose_waypoints(
             terminal.position[:, 0, :, 0].unsqueeze(1),
             terminal.quaternion[:, 0, :, 0].unsqueeze(1),
         )
-        valid = ik.success & (position_error <= final_tolerance[0]).all(dim=-1)
+        valid = ik.success & (position_error[..., tracked_mask] <= final_tolerance[0]).all(dim=-1)
         if track_orientation:
-            valid = valid & (rotation_error <= final_tolerance[1]).all(dim=-1)
+            valid = valid & (rotation_error[..., tracked_mask] <= final_tolerance[1]).all(dim=-1)
         if not bool(valid.any()):
             continue
         has_endpoint = valid.any(dim=-1)
@@ -573,6 +619,7 @@ def _plan_pose_waypoints(
             path_tolerance=path_tolerance,
             final_tolerance=final_tolerance,
             track_orientation=track_orientation,
+            tracked_tool_frames=tracked_tool_frames,
         )
         result.success &= has_endpoint[:, None]
         result.debug_info["terminal_ik_valid"] = has_endpoint.clone()
@@ -895,8 +942,12 @@ class MotionPlanner:
         """Follow ordered Cartesian poses with the configured fixed-shape joint-space optimization.
 
         Waypoints are ``[batch,1..256,links,1,3/4]``, excluding the current FK pose.
-        The target count must fit the configured spline's reference intervals:
-        default 16 controls retain up to 72 targets; 64 controls retain up to 256.
+        ``waypoints.tool_frames`` may be any non-empty subset of the planner's
+        configured ``tool_frames``; omitted frames remain unconstrained (free to
+        move for collision avoidance or whole-body balance) without recapturing
+        CUDA graphs. The target count must fit the configured spline's reference
+        intervals: default 16 controls retain up to 72 targets; 64 controls retain
+        up to 256.
         Positions interpolate linearly between waypoints; rotations use SLERP.
         Set ``track_orientation=False`` to ignore rotations, including the final target.
         Tolerances are ``(position_m, orientation_rad)``. Every native and dense

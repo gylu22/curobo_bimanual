@@ -389,6 +389,7 @@ class TrajOptSolver:
         path_tolerance: Optional[Tuple[float, float]],
         final_tolerance: Optional[Tuple[float, float]],
         track_orientation: bool,
+        tracked_tool_frames: Optional[List[str]] = None,
     ) -> Iterator[None]:
         """Update existing device criteria for one call and restore them without recapture."""
         if not enabled:
@@ -398,6 +399,15 @@ class TrajOptSolver:
             log_and_raise("waypoint tracking requires path_tolerance and final_tolerance")
         validate_pose_tolerance(path_tolerance)
         validate_pose_tolerance(final_tolerance)
+        if tracked_tool_frames is not None:
+            if (
+                len(tracked_tool_frames) == 0
+                or len(set(tracked_tool_frames)) != len(tracked_tool_frames)
+                or not set(tracked_tool_frames).issubset(self.tool_frames)
+            ):
+                log_and_raise(
+                    "tracked_tool_frames must be a non-empty subset of the solver tool_frames"
+                )
         metrics_rollouts = (
             self.metrics_rollout,
             self.additional_metrics_rollouts["interpolated_rollout"],
@@ -425,6 +435,7 @@ class TrajOptSolver:
         rollouts = self.get_all_rollout_instances() + list(
             self.additional_metrics_rollouts.values()
         )
+        tracked_set = set(tracked_tool_frames) if tracked_tool_frames is not None else None
         try:
             for rollout in rollouts:
                 for cost in rollout.get_cost_component_by_name("tool_pose"):
@@ -441,16 +452,36 @@ class TrajOptSolver:
                             cost._apply_tolerance_to_cost.clone(),
                         )
                     )
+                    active_mask = (
+                        torch.tensor(
+                            [frame in tracked_set for frame in cost.tool_frames],
+                            device=self.device_cfg.device,
+                            dtype=torch.bool,
+                        )
+                        if tracked_set is not None
+                        else None
+                    )
+                    all_active = active_mask is None or bool(active_mask.all())
                     for prefix in ("path", "terminal"):
                         for kind in ("position", "rotation"):
-                            getattr(criteria, f"{prefix}_{kind}_projector").copy_(identity)
+                            projector = getattr(criteria, f"{prefix}_{kind}_projector")
+                            if all_active:
+                                projector.copy_(identity)
+                            else:
+                                projector.zero_()
+                                projector[active_mask] = identity
                             getattr(criteria, f"{prefix}_{kind}_axis_scale").fill_(1.0)
                         if not track_orientation:
                             getattr(criteria, f"{prefix}_rotation_axis_scale").zero_()
                     criteria.path_tolerance.copy_(path_deadband)
                     criteria.terminal_tolerance.copy_(final_deadband)
-                    criteria.enforce_path_tolerance.fill_(1.0)
-                    criteria.enforce_terminal_tolerance.fill_(1.0)
+                    if all_active:
+                        criteria.enforce_path_tolerance.fill_(1.0)
+                        criteria.enforce_terminal_tolerance.fill_(1.0)
+                    else:
+                        active_float = active_mask.to(dtype=criteria.enforce_path_tolerance.dtype)
+                        criteria.enforce_path_tolerance.copy_(active_float)
+                        criteria.enforce_terminal_tolerance.copy_(active_float)
                     cost._apply_tolerance_to_cost.zero_()
                     cost._refresh_pose_metric_buffers()
             yield
@@ -461,7 +492,12 @@ class TrajOptSolver:
                 cost._apply_tolerance_to_cost.copy_(cost_deadband)
                 cost._refresh_pose_metric_buffers()
 
-    def _attach_path_errors(self, result: TrajOptSolverResult, reference: GoalToolPose) -> None:
+    def _attach_path_errors(
+        self,
+        result: TrajOptSolverResult,
+        reference: GoalToolPose,
+        tracked_tool_frames: Optional[List[str]] = None,
+    ) -> None:
         """Attach selected native-grid errors in physical units without changing selection."""
         state = result.js_solution
         batch, seeds, horizon, dof = state.position.shape
@@ -479,6 +515,16 @@ class TrajOptSolver:
             reference.position.squeeze(3).unsqueeze(1),
             reference.quaternion.squeeze(3).unsqueeze(1),
         )
+        if tracked_tool_frames is not None:
+            tracked_set = set(tracked_tool_frames)
+            if len(tracked_set) < links:
+                inactive = torch.tensor(
+                    [frame not in tracked_set for frame in reference.tool_frames],
+                    device=result.path_position_error.device,
+                    dtype=torch.bool,
+                )
+                result.path_position_error[..., inactive] = 0.0
+                result.path_rotation_error[..., inactive] = 0.0
 
     def _update_rollout_params(self, goal_buffer, include_auxiliary_rollout=True):
         self.core.update_rollout_params(goal_buffer, include_auxiliary_rollout)
@@ -1281,6 +1327,7 @@ class TrajOptSolver:
         track_orientation: bool = True,
         path_tolerance: Optional[Tuple[float, float]] = None,
         final_tolerance: Optional[Tuple[float, float]] = None,
+        tracked_tool_frames: Optional[List[str]] = None,
     ) -> TrajOptSolverResult:
         """Solve trajectory optimization for target tool poses in Cartesian space.
 
@@ -1340,6 +1387,10 @@ class TrajOptSolver:
                 and shortest rotation radians, shared across samples and tool links.
             final_tolerance: Required when tracking: endpoint position meters and
                 shortest rotation radians. Both tolerance pairs must be positive.
+            tracked_tool_frames: Optional subset of ``tool_frames`` to track when
+                *track_intermediate* is ``True``. Omitted frames have their path
+                and terminal pose residuals disabled for the call. ``None`` tracks
+                all configured tool frames.
 
         Returns:
             :class:`TrajOptSolverResult` containing the best trajectories ranked by
@@ -1465,7 +1516,11 @@ class TrajOptSolver:
         )
 
         with self._waypoint_tracking(
-            track_intermediate, path_tolerance, final_tolerance, track_orientation
+            track_intermediate,
+            path_tolerance,
+            final_tolerance,
+            track_orientation,
+            tracked_tool_frames=tracked_tool_frames,
         ):
             result = self._solve_impl(
                 current_state=current_state,
@@ -1490,7 +1545,9 @@ class TrajOptSolver:
             result.path_position_error = result.path_rotation_error = None
             result.waypoint_indices = None
             if track_intermediate:
-                self._attach_path_errors(result, goal_tool_poses)
+                self._attach_path_errors(
+                    result, goal_tool_poses, tracked_tool_frames=tracked_tool_frames
+                )
         if needs_pad:
             from curobo._src.solver.solver_ik import _slice_batch_result
 

@@ -66,11 +66,21 @@ def interpolate_pose_waypoints(
     The start is supplied separately. Padding and both active endpoints are static.
     Translation is piecewise linear; orientation uses sign-consistent SLERP.
     The target count must fit the active native reference intervals.
+    ``waypoints.tool_frames`` may be any non-empty, duplicate-free subset of
+    ``start.tool_frames``; omitted frames are padded with their static ``start``
+    poses in ``start.tool_frames`` order to preserve fixed-shape rollout buffers.
     """
     if not 1 <= waypoints.horizon <= 256 or waypoints.num_goalset != 1:
         log_and_raise("waypoints require 1 to 256 ordered targets and goalset size one")
-    if start.horizon != 1 or start.tool_frames != waypoints.tool_frames:
-        log_and_raise("waypoint frames must match the single current FK pose")
+    if (
+        start.horizon != 1
+        or len(waypoints.tool_frames) == 0
+        or len(set(waypoints.tool_frames)) != len(waypoints.tool_frames)
+        or not set(waypoints.tool_frames).issubset(start.tool_frames)
+    ):
+        log_and_raise(
+            "waypoint frames must be a non-empty subset of the single current FK pose"
+        )
     if (
         waypoints.position.shape[-1] != 3
         or waypoints.quaternion.device != waypoints.position.device
@@ -84,7 +94,26 @@ def interpolate_pose_waypoints(
         log_and_raise("waypoint position and quaternion shapes must match")
     if not bool(torch.isfinite(waypoints.position).all()):
         log_and_raise("waypoint positions must be finite")
-    quaternion = torch.cat((start.quaternion.unsqueeze(3), waypoints.quaternion), dim=1)
+
+    waypoint_position = waypoints.position
+    waypoint_quaternion = waypoints.quaternion
+    if waypoints.tool_frames != start.tool_frames:
+        waypoint_position = (
+            start.position.unsqueeze(3)
+            .expand(-1, waypoints.horizon, -1, -1, -1)
+            .clone()
+        )
+        waypoint_quaternion = (
+            start.quaternion.unsqueeze(3)
+            .expand(-1, waypoints.horizon, -1, -1, -1)
+            .clone()
+        )
+        for src_idx, frame_name in enumerate(waypoints.tool_frames):
+            dst_idx = start.tool_frames.index(frame_name)
+            waypoint_position[:, :, dst_idx] = waypoints.position[:, :, src_idx]
+            waypoint_quaternion[:, :, dst_idx] = waypoints.quaternion[:, :, src_idx]
+
+    quaternion = torch.cat((start.quaternion.unsqueeze(3), waypoint_quaternion), dim=1)
     norm = quaternion.norm(dim=-1, keepdim=True)
     if not bool(torch.isfinite(quaternion).all() & (norm > 0).all()):
         log_and_raise("waypoint quaternions must be finite and nonzero")
@@ -93,7 +122,7 @@ def interpolate_pose_waypoints(
         (quaternion[:, 1:] * quaternion[:, :-1]).sum(dim=-1, keepdim=True) < 0, -1.0, 1.0
     ).cumprod(dim=1)
     quaternion = torch.cat((quaternion[:, :1], quaternion[:, 1:] * signs), dim=1)
-    position = torch.cat((start.position.unsqueeze(3), waypoints.position), dim=1)
+    position = torch.cat((start.position.unsqueeze(3), waypoint_position), dim=1)
     if not bool(torch.isfinite(position).all()):
         log_and_raise("current and waypoint positions must be finite")
     active = horizon - 2 * padding
@@ -117,7 +146,7 @@ def interpolate_pose_waypoints(
     interpolated[:, indices] = position
     rotation[:, indices] = quaternion
     return GoalToolPose(
-        tool_frames=waypoints.tool_frames.copy(),
+        tool_frames=start.tool_frames.copy(),
         position=torch.cat(
             (
                 position[:, :1].expand(-1, padding, -1, -1, -1),

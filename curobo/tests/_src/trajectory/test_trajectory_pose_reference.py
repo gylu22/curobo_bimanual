@@ -201,3 +201,66 @@ def test_dense_reference_nonfinite_progress_stays_in_bounds(cuda_device_cfg: Dev
     )
     assert torch.isfinite(output_position).all() and torch.isfinite(output_quaternion).all()
     assert not torch.isfinite(progress).any()
+
+
+def test_interpolation_supports_tool_frame_subset_and_reordering() -> None:
+    """Subset waypoints pad omitted frames with static start poses in canonical order."""
+    start_pos = torch.tensor(
+        [[[[1.0, 2.0, 3.0], [-1.0, 0.5, 0.2]]]], dtype=torch.float32
+    )
+    start_quat = torch.tensor(
+        [[[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]]]], dtype=torch.float32
+    )
+    start = ToolPose(["a", "b"], start_pos, start_quat)
+
+    wp_b_pos = torch.tensor(
+        [[-0.5, 0.5, 0.2], [-0.2, 0.8, 0.4]], dtype=torch.float32
+    ).reshape(1, 2, 1, 1, 3)
+    wp_b_quat = torch.tensor(
+        [[0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]], dtype=torch.float32
+    ).reshape(1, 2, 1, 1, 4)
+    subset = GoalToolPose(["b"], wp_b_pos, wp_b_quat)
+    reference = interpolate_pose_waypoints(subset, start, horizon=81, padding=4)
+
+    assert reference.tool_frames == ["a", "b"]
+    assert reference.position.shape == (1, 81, 2, 1, 3)
+    # Omitted frame 'a' stays fixed at its static start pose
+    torch.testing.assert_close(
+        reference.position[:, :, 0],
+        start_pos[:, :, 0:1].expand(-1, 81, -1, -1),
+    )
+    torch.testing.assert_close(
+        reference.quaternion[:, :, 0],
+        start_quat[:, :, 0:1].expand(-1, 81, -1, -1),
+    )
+    # Tracked frame 'b' hits its final target
+    torch.testing.assert_close(reference.position[:, -1, 1], wp_b_pos[:, -1, 0])
+
+    # Reordered frames align to start.tool_frames order
+    wp_a_pos = torch.tensor(
+        [[1.2, 2.0, 3.0], [1.5, 2.1, 3.2]], dtype=torch.float32
+    ).reshape(1, 2, 1, 1, 3)
+    wp_a_quat = torch.tensor(
+        [[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]], dtype=torch.float32
+    ).reshape(1, 2, 1, 1, 4)
+    reordered = GoalToolPose(
+        ["b", "a"],
+        torch.cat((wp_b_pos, wp_a_pos), dim=2),
+        torch.cat((wp_b_quat, wp_a_quat), dim=2),
+    )
+    reordered_ref = interpolate_pose_waypoints(reordered, start, horizon=81, padding=4)
+    assert reordered_ref.tool_frames == ["a", "b"]
+    torch.testing.assert_close(reordered_ref.position[:, -1, 0], wp_a_pos[:, -1, 0])
+    torch.testing.assert_close(reordered_ref.position[:, -1, 1], wp_b_pos[:, -1, 0])
+
+    # Invalid subsets (unknown or duplicate frames) are rejected
+    unknown = GoalToolPose(["c"], wp_b_pos, wp_b_quat)
+    with pytest.raises(ValueError, match="subset"):
+        interpolate_pose_waypoints(unknown, start, horizon=81, padding=4)
+    duplicate = GoalToolPose(
+        ["a", "a"],
+        torch.cat((wp_a_pos, wp_a_pos), dim=2),
+        torch.cat((wp_a_quat, wp_a_quat), dim=2),
+    )
+    with pytest.raises(ValueError, match="subset"):
+        interpolate_pose_waypoints(duplicate, start, horizon=81, padding=4)
