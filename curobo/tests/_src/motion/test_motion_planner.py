@@ -826,6 +826,9 @@ class TestMotionPlannerPlanSingleGoalset:
         planner.config = SimpleNamespace()
         planner.ik_solver = CapturingIkSolver()
         planner.trajopt_solver = CapturingTrajoptSolver()
+        # This routing-only fixture bypasses construction and does not model FK.
+        planner.trajopt_solver.kinematics = None
+        planner._pose_task_validator = SimpleNamespace(validate=lambda *args: True)
         planner.graph_planner = object()
         planner.graph_seed_fitter = None
         graph_calls = []

@@ -36,6 +36,9 @@ from curobo._src.motion.motion_planner import (
     _plan_pose_waypoints,
     _prepare_waypoint_problem,
     _should_evaluate_seed_before_trajopt,
+    _clear_graph_pose_task_constraints,
+    _sync_graph_relative_transform_constraint,
+    _sync_graph_tool_pose_constraint,
 )
 from curobo._src.motion.motion_planner_cfg import (
     MotionPlannerCfg,
@@ -363,6 +366,7 @@ class BatchMotionPlanner:
             TrajOptSolverResult with per-problem success, or None if IK
             never found any solution across all attempts.
         """
+        _clear_graph_pose_task_constraints(self)
         batch_size = self.batch_size
         initial_iters = _initial_iteration_budget(self.trajopt_solver, outer_iterations)
         num_seeds = self.trajopt_solver.config.num_seeds
@@ -399,6 +403,8 @@ class BatchMotionPlanner:
                     ik_result.solution,
                     goal_valid=ik_result.success,
                     use_bspline_fitter=use_implicit_goal,
+                    tool_relative_transform_target=tool_relative_transform_target,
+                    goal_tool_poses=goal_tool_poses,
                 )
                 trajectory_source = "graph_fit" if seed_fitter is not None else "graph"
                 used_graph_seed = True
@@ -498,6 +504,7 @@ class BatchMotionPlanner:
         Returns:
             TrajOptSolverResult with per-problem success.
         """
+        _clear_graph_pose_task_constraints(self)
         batch_size = self.batch_size
         device = current_state.position.device
 
@@ -855,6 +862,8 @@ class BatchMotionPlanner:
         seed_config: torch.Tensor,
         goal_valid: Optional[torch.Tensor] = None,
         use_bspline_fitter: bool = True,
+        tool_relative_transform_target: Optional[ToolRelativeTransformTarget] = None,
+        goal_tool_poses: Optional[GoalToolPose] = None,
     ) -> Optional[torch.Tensor]:
         """Query graph planner for trajectory seeds across all batch*seed pairs.
 
@@ -868,6 +877,8 @@ class BatchMotionPlanner:
         """
         from curobo._src.graph_planner.graph_planner_prm import TrajInterpolationType
 
+        _sync_graph_relative_transform_constraint(self, tool_relative_transform_target)
+        _sync_graph_tool_pose_constraint(self, goal_tool_poses)
         batch_size = self.batch_size
         num_seeds = seed_config.shape[1] if seed_config.ndim == 3 else seed_config.shape[0]
         dof = self.trajopt_solver.action_dim

@@ -9,7 +9,7 @@ import sys
 from contextlib import contextmanager
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Callable, Dict, Iterator, List, Mapping, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Mapping, Optional, Tuple, Union
 
 import torch
 
@@ -19,6 +19,12 @@ from curobo._src.cost.criteria_tool_velocity_limit import ToolVelocityLimitCrite
 from curobo._src.cost.tool_pose_criteria import ToolPoseCriteria
 from curobo._src.geom.collision.collision_scene import create_scene_collision
 from curobo._src.geom.types import SceneCfg
+from curobo._src.motion.motion_payload import (
+    ScenePayload,
+    scoped_attached_payload,
+    scoped_payload_inertia,
+    scoped_scene_payload,
+)
 from curobo._src.motion.motion_planner_cfg import (
     MotionPlannerCfg,
     is_rrt_graph_planner_algorithm,
@@ -28,6 +34,7 @@ from curobo._src.motion.planner_grasp import (
     GraspPhasePlanner,
 )
 from curobo._src.motion.planner_grasp import axis_string_to_vector as _axis_string_to_vector
+from curobo._src.motion.validation_pose_task import PoseTaskValidator
 from curobo._src.robot.kinematics.kinematics import Kinematics
 from curobo._src.robot.kinematics.kinematics_state import KinematicsState
 from curobo._src.solver.solver_ik import IKSolver
@@ -51,6 +58,92 @@ from curobo._src.util.logging import log_and_raise
 
 if TYPE_CHECKING:
     from curobo._src.motion.motion_planner_batch import BatchMotionPlanner
+
+
+def _clear_graph_pose_task_constraints(
+    planner: Union[MotionPlanner, BatchMotionPlanner],
+) -> None:
+    """Clear auto-installed task constraints before a new request or preflight rejection."""
+    if getattr(planner, "_graph_relative_transform_constraint_active", False):
+        _sync_graph_relative_transform_constraint(planner, None)
+    if getattr(planner, "_graph_tool_pose_constraint_active", False):
+        _sync_graph_tool_pose_constraint(planner, None)
+
+
+def _sync_graph_relative_transform_constraint(
+    planner: Union[MotionPlanner, BatchMotionPlanner],
+    target: Optional[ToolRelativeTransformTarget],
+) -> None:
+    """Route strict relative path criteria to RRT; clear them for ordinary queries."""
+    graph = planner.graph_planner
+    if graph is None:
+        return
+    costs = (
+        planner.trajopt_solver.metrics_rollout.get_cost_component_by_name("tool_relative_transform")
+        if target is not None
+        else []
+    )
+    strict_costs = [
+        cost
+        for cost in costs
+        if cost.config.enforce_path_tolerance
+        and any(
+            criteria.enabled
+            for criteria in cost.config.tool_relative_transform_criteria.values()
+        )
+    ]
+    if not strict_costs:
+        if getattr(planner, "_graph_relative_transform_constraint_active", False):
+            graph.disable_tool_relative_transform_constraint()
+            planner._graph_relative_transform_constraint_active = False
+        return
+    if not is_rrt_graph_planner_algorithm(planner.config.graph_planner_algorithm):
+        log_and_raise("Relative-transform path constraints require graph_planner_algorithm='rrt'")
+    config = strict_costs[0].config
+    if config.symmetric:
+        graph.update_tool_relative_transform_constraint(
+            target, config.tool_relative_transform_criteria, symmetric=True,
+        )
+    else:
+        graph.update_tool_relative_transform_constraint(target, config.tool_relative_transform_criteria)
+    planner._graph_relative_transform_constraint_active = True
+
+
+def _sync_graph_tool_pose_constraint(
+    planner: Union[MotionPlanner, BatchMotionPlanner],
+    goal_tool_poses: Optional[GoalToolPose],
+) -> None:
+    """Route enforced path fields to RRT without imposing terminal position goals."""
+    graph = planner.graph_planner
+    if graph is None:
+        return
+    manager = (
+        planner.trajopt_solver.metrics_rollout.metrics_convergence_manager
+        if goal_tool_poses is not None
+        else None
+    )
+    cost = manager.get_cost("tool_pose") if manager is not None else None
+    criteria = cost.config.tool_pose_criteria if cost is not None and cost.enabled else {}
+    enforced = {frame: bool(value.enforce_path_tolerance) for frame, value in criteria.items()}
+    if not any(enforced.values()):
+        if getattr(planner, "_graph_tool_pose_constraint_active", False):
+            graph.disable_tool_pose_constraint()
+            planner._graph_tool_pose_constraint_active = False
+        return
+    if not is_rrt_graph_planner_algorithm(planner.config.graph_planner_algorithm):
+        log_and_raise("Tool-pose path constraints require graph_planner_algorithm='rrt'")
+    graph.update_tool_pose_constraint(
+        goal_tool_poses.reorder_links(list(criteria)),
+        {
+            frame: (
+                value
+                if enforced[frame]
+                else ToolPoseCriteria.disabled(device_cfg=value.device_cfg)
+            )
+            for frame, value in criteria.items()
+        },
+    )
+    planner._graph_tool_pose_constraint_active = True
 
 
 def _make_warmup_goalset_poses(
@@ -292,10 +385,21 @@ def _create_graph_seed_fitter(config: MotionPlannerCfg, trajopt_solver, num_lane
         BSplineTimeOptimalSeedFitter,
     )
 
+    fitter_kwargs: Dict[str, Any] = {
+        "num_lanes": num_lanes,
+        "use_cuda_graph": config.trajopt_solver_config.use_cuda_graph,
+    }
+    if config.graph_seed_acceleration_regularization is not None:
+        fitter_kwargs["acceleration_regularization"] = float(
+            config.graph_seed_acceleration_regularization
+        )
+    if config.graph_seed_timing_regularization is not None:
+        fitter_kwargs["timing_regularization"] = float(config.graph_seed_timing_regularization)
+    if config.graph_seed_irls_iterations is not None:
+        fitter_kwargs["irls_iterations"] = int(config.graph_seed_irls_iterations)
     return BSplineTimeOptimalSeedFitter.from_transition_model(
         trajopt_solver.transition_model,
-        num_lanes=num_lanes,
-        use_cuda_graph=config.trajopt_solver_config.use_cuda_graph,
+        **fitter_kwargs,
     )
 
 
@@ -703,6 +807,7 @@ class MotionPlanner:
         self.trajopt_solver = TrajOptSolver(
             self.config.trajopt_solver_config, self.scene_collision_checker
         )
+        self._pose_task_validator = PoseTaskValidator(self.trajopt_solver.metrics_rollout)
         self.graph_planner = None
         self.graph_seed_fitter = _create_graph_seed_fitter(
             self.config,
@@ -988,10 +1093,24 @@ class MotionPlanner:
         ``outer_iterations`` caps initial solve/check passes per optimization, including
         RRT-seeded retries. The default is two passes of 50 optimizer iterations.
         Additional passes stop on success; refinement keeps its separate 25-iteration budget.
+
+        Strict path criteria activate single-problem, single-endpoint boundary checks
+        before IK. Invalid inputs or inconsistent relative goals raise an error.
+        A start violating the relative or pose path policy returns None with a warning.
+        Measured states must carry joint names; goal quaternions must be normalized.
         """
+        _clear_graph_pose_task_constraints(self)
         if current_state.ndim > 2:
             log_and_raise(f"current_state must be a 2D tensor, got shape: {current_state.shape}")
         initial_iters = _initial_iteration_budget(self.trajopt_solver, outer_iterations)
+
+        if not self._warming_up:
+            self._reset_graph_telemetry()
+            self._last_planning_attempts = 0
+            if not self._pose_task_validator.validate(
+                goal_tool_poses, current_state, tool_relative_transform_target, self.kinematics
+            ):
+                return None
 
         if goal_tool_poses.num_goalset > 1:
             return self._plan_pose_goalset(
@@ -1093,6 +1212,8 @@ class MotionPlanner:
                     seed_config,
                     goal_valid=ik_success,
                     use_bspline_fitter=use_implicit_goal,
+                    tool_relative_transform_target=tool_relative_transform_target,
+                    goal_tool_poses=goal_tool_poses,
                 )
                 if graph_seed is None:
                     continue
@@ -1234,6 +1355,7 @@ class MotionPlanner:
         Returns:
             TrajOptSolverResult, or None if planning failed.
         """
+        _clear_graph_pose_task_constraints(self)
         self._reset_graph_telemetry()
         if current_state.ndim > 2:
             log_and_raise(f"current_state must be a 2D tensor, got shape: {current_state.shape}")
@@ -1318,6 +1440,8 @@ class MotionPlanner:
         seed_config: torch.Tensor,
         goal_valid: Optional[torch.Tensor] = None,
         use_bspline_fitter: bool = True,
+        tool_relative_transform_target: Optional[ToolRelativeTransformTarget] = None,
+        goal_tool_poses: Optional[GoalToolPose] = None,
     ) -> Optional[torch.Tensor]:
         """Query graph planner for trajectory seeds.
 
@@ -1335,6 +1459,8 @@ class MotionPlanner:
             knots when configured; lanes without a graph path fit a straight
             joint-space line to the same B-spline representation.
         """
+        _sync_graph_relative_transform_constraint(self, tool_relative_transform_target)
+        _sync_graph_tool_pose_constraint(self, goal_tool_poses)
         dof = self.trajopt_solver.action_dim
         num_seeds = seed_config.shape[1] if seed_config.ndim == 3 else seed_config.shape[0]
         seed_config = seed_config.reshape(1, num_seeds, dof)
@@ -1661,6 +1787,79 @@ class MotionPlanner:
         if self.graph_planner is not None:
             self.graph_planner.reset_buffer()
             self.graph_planner.reset_seed()
+
+    @contextmanager
+    def payload_inertia(
+        self, link_name: str, mass: float, com: torch.Tensor, inertia: torch.Tensor,
+    ) -> Iterator[None]:
+        """Temporarily add a rigid payload to a dynamics-enabled planner.
+
+        Supply positive kg, link-local CoM [3] in meters, and centroidal inertia
+        [xx, yy, zz, xy, xz, yz] in link axes (kg m²). Serialize with other solves.
+        Collision geometry is managed separately. Restore on normal or exceptional exit.
+        """
+        with scoped_payload_inertia(
+            self.kinematics.kinematics_config, self.update_link_inertial, self.reset_seed,
+            link_name, mass, com, inertia,
+        ):
+            yield
+
+    @contextmanager
+    def attached_payload(
+        self, link_name: str, joint_state: JointState, spheres: torch.Tensor,
+        mass: Optional[float] = None,
+        com: Optional[torch.Tensor] = None,
+        inertia: Optional[torch.Tensor] = None,
+    ) -> Iterator[None]:
+        """Temporarily attach pre-fitted link-local geometry and optional payload inertia.
+
+        Omit ``mass``, ``com``, and ``inertia`` (or pass ``mass=0.0`` without
+        ``com``/``inertia``) for geometry-only attachment that leaves link
+        inertial properties unchanged. Otherwise, spheres [N,4] (xyz,radius),
+        CoM [3] and centroidal inertia [xx,yy,zz,xy,xz,yz] use the named link axes. Use float32 model-device
+        tensors, meters, kg and kg m². Preallocate sphere slots before construction.
+        Requires shared planner model storage and a named measured joint state.
+        Existing attachments are rejected. Kinematic mode updates mass/CoM;
+        enabled dynamics models also refresh their reduced inertial properties.
+        Exit restores entering sphere/inertial values, including on exceptions.
+        Serialize with solves and model changes; do not attach/detach inside the
+        scope. World obstacles and release poses remain caller-managed. The full
+        payload is counted once, without modeling dual-arm force allocation.
+        """
+        with scoped_attached_payload(self, link_name, joint_state, spheres, mass, com, inertia):
+            yield
+
+    @contextmanager
+    def attached_payload_from_scene(
+        self, link_name: str, joint_state: JointState, obstacle_names: List[str],
+        mass: Optional[float] = None,
+        com: Optional[torch.Tensor] = None,
+        inertia: Optional[torch.Tensor] = None,
+        *,
+        num_spheres: Optional[int] = None, sphere_fit_type: str = "voxel",
+        surface_radius: float = 0.002,
+        collision_spheres: Optional[torch.Tensor] = None,
+    ) -> Iterator[ScenePayload]:
+        """Scope a named scene assembly and optional link-local payload inertial properties.
+
+        Fits live scene geometry within reserved slots and disables world copies.
+        Mass/CoM/inertia units, frames, and geometry-only omission match
+        ``attached_payload``. Successful exit
+        restores the scene unless the handle's release(named_state) was called;
+        release uses measured FK to place all objects before re-enabling them.
+        Exceptions roll back original poses and enable flags. Single environment,
+        shared model storage and serialized updates are required. Fitting can be
+        expensive; use attached_payload with pre-fitted spheres for repeated tasks.
+        Optional qualified collision_spheres [N,4] in link coordinates bypass
+        fitting while retaining scene/release ownership; num_spheres then must
+        be omitted. The caller must ensure coverage matches the scene assembly.
+        """
+        with scoped_scene_payload(
+            self, link_name, joint_state, obstacle_names, mass, com, inertia,
+            num_spheres, sphere_fit_type, surface_radius,
+            collision_spheres,
+        ) as payload:
+            yield payload
 
     def update_link_inertial(
         self,

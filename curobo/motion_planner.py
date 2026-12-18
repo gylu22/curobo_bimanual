@@ -42,11 +42,15 @@ The count applies separately to each direct or RRT-seeded solve, not to the whol
 refinement passes. The same pass-count contract applies to ``BatchMotionPlanner``.
 """
 
+from curobo._src.motion.motion_bimanual_carry_cfg import BimanualCarryCfg
+from curobo._src.motion.motion_payload import ScenePayload
 from curobo._src.motion.motion_planner import MotionPlanner
 from curobo._src.motion.motion_planner_cfg import MotionPlannerCfg
 from curobo._src.motion.motion_planner_result import GraspPlanResult
 
 __all__ = [
+    "BimanualCarryCfg",
+    "ScenePayload",
     "MotionPlanner",
     "MotionPlannerCfg",
     "GraspPlanResult",

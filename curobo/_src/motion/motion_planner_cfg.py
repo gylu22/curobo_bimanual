@@ -60,6 +60,12 @@ class MotionPlannerCfg:
     graph_planner_algorithm: str = "prm"
     rrt_graph_planner_config: Optional[RRTGraphPlannerCfg] = None
     fit_graph_seed_to_bspline: bool = True
+    #: Optional acceleration penalty override for the B-spline graph-seed fitter; None uses fitter default.
+    graph_seed_acceleration_regularization: Optional[float] = None
+    #: Optional timing penalty override for the B-spline graph-seed fitter; None uses fitter default.
+    graph_seed_timing_regularization: Optional[float] = None
+    #: Optional IRLS iteration count override for the B-spline graph-seed fitter; None uses fitter default.
+    graph_seed_irls_iterations: Optional[int] = None
     always_run_trajopt: bool = True
     run_trajopt_on_graph_seed: bool = True
     enable_trajopt: bool = True
@@ -87,6 +93,25 @@ class MotionPlannerCfg:
             log_and_raise("run_trajopt_on_graph_seed must be a boolean")
         if not isinstance(self.enable_trajopt, bool):
             log_and_raise("enable_trajopt must be a boolean")
+        for field_name in (
+            "graph_seed_acceleration_regularization",
+            "graph_seed_timing_regularization",
+        ):
+            value = getattr(self, field_name)
+            if value is not None and (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or value < 0.0
+                or value != value
+                or value == float("inf")
+            ):
+                log_and_raise(f"{field_name} must be a finite non-negative float or None")
+        if self.graph_seed_irls_iterations is not None and (
+            isinstance(self.graph_seed_irls_iterations, bool)
+            or not isinstance(self.graph_seed_irls_iterations, int)
+            or self.graph_seed_irls_iterations < 1
+        ):
+            log_and_raise("graph_seed_irls_iterations must be a positive int or None")
         self.graph_planner_algorithm = _resolve_graph_planner_selection(
             self.graph_planner_algorithm
         )
@@ -155,6 +180,9 @@ class MotionPlannerCfg:
         graph_planner_algorithm: str = "prm",
         rrt_planner_config: Optional[Union[BiRRTConfig, Dict[str, Any]]] = None,
         fit_graph_seed_to_bspline: bool = True,
+        graph_seed_acceleration_regularization: Optional[float] = None,
+        graph_seed_timing_regularization: Optional[float] = None,
+        graph_seed_irls_iterations: Optional[int] = None,
         always_run_trajopt: bool = True,
         run_trajopt_on_graph_seed: bool = True,
         enable_trajopt: bool = True,
@@ -469,6 +497,9 @@ class MotionPlannerCfg:
             graph_planner_algorithm=graph_planner_algorithm,
             rrt_graph_planner_config=resolved_rrt_graph_planner_config,
             fit_graph_seed_to_bspline=fit_graph_seed_to_bspline,
+            graph_seed_acceleration_regularization=graph_seed_acceleration_regularization,
+            graph_seed_timing_regularization=graph_seed_timing_regularization,
+            graph_seed_irls_iterations=graph_seed_irls_iterations,
             always_run_trajopt=always_run_trajopt,
             run_trajopt_on_graph_seed=run_trajopt_on_graph_seed,
             enable_trajopt=enable_trajopt,
