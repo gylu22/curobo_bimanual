@@ -64,6 +64,7 @@ def _make_solve_state(batch_size: int = 2) -> SolveState:
 class _CapturingCore:
     def __init__(self):
         self.kinematics = SimpleNamespace(tool_frames=["tool"])
+        self.auxiliary_rollout = SimpleNamespace(horizon=1)
         self.kwargs = None
 
     def prepare_goal_buffer(self, **kwargs):
@@ -114,6 +115,21 @@ def test_relative_target_group_count_must_match_problem_batch():
 
     with pytest.raises(ValueError, match="one shared target group or one group per problem"):
         _pad_tool_relative_transform_target(target, batch_size=2, max_batch=4)
+
+
+def test_relative_target_rejects_unconfigured_solver_rollout() -> None:
+    """A supplied relation must not be silently ignored by default rollouts."""
+    core = object.__new__(SolverCore)
+    core.metrics_rollout = SimpleNamespace(get_cost_component_by_name=lambda name: [])
+    core.auxiliary_rollout = core.metrics_rollout
+    core.optimizer_rollouts = []
+    core.additional_metrics_rollouts = {}
+    with pytest.raises(ValueError, match="requires an enabled tool_relative_transform_cfg"):
+        core.prepare_goal_buffer(
+            _make_solve_state(),
+            _make_goal(),
+            tool_relative_transform_target=_make_target(1),
+        )
 
 
 def test_core_refreshes_interpolated_absolute_and_relative_targets():
@@ -206,6 +222,7 @@ def test_ik_solve_pose_forwards_relative_target(monkeypatch):
 
 def test_trajopt_solve_pose_forwards_relative_target():
     solver = object.__new__(TrajOptSolver)
+    solver.core = _CapturingCore()
     solver.config = SimpleNamespace(
         max_batch_size=2,
         num_seeds=1,
@@ -213,7 +230,7 @@ def test_trajopt_solve_pose_forwards_relative_target():
         multi_env=False,
     )
     captured = {}
-    expected_result = object()
+    expected_result = SimpleNamespace()
 
     def solve_impl(**kwargs):
         captured.update(kwargs)

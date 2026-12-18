@@ -483,6 +483,12 @@ class RobotCostManager:
                     rotation_error,
                     "tool_relative_transform_orientation_tolerance",
                 )
+                convergence.add(
+                    relative_cost.get_path_feasibility(
+                        position_error, rotation_error, state.tool_poses
+                    ),
+                    "tool_relative_transform_path_valid",
+                )
 
         return convergence
 

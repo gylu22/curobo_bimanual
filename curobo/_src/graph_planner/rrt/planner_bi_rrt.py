@@ -1921,6 +1921,7 @@ class BiRRTPlanner:
         self,
         target: ToolRelativeTransformTarget,
         criteria: Dict[str, ToolRelativeTransformCriteria],
+        symmetric: bool = False,
     ) -> None:
         """Update one-reference relative tool constraints for projected RRT."""
         constraint_cfg = self.resources.config.rollout_config.constraint_cfg
@@ -1929,6 +1930,8 @@ class BiRRTPlanner:
                 "Projected RRT requires tool_relative_transform_cfg in its constraint rollout"
             )
         relative_cfg = constraint_cfg.tool_relative_transform_cfg
+        if getattr(relative_cfg, "symmetric", False) != symmetric:
+            log_and_raise("RRT and trajectory relative constraints must use the same symmetric policy")
         tool_frames = self.resources.kinematics.tool_frames
         if target.num_target_groups != 1:
             log_and_raise("RRT relative-transform target requires one shared target group")
@@ -1953,10 +1956,14 @@ class BiRRTPlanner:
 
         if self._constraint_tool_relative_transform_target is None:
             self.reset_cuda_graph()
-        self._constraint_tool_relative_transform_target = target.clone()
-        self._constraint_tool_relative_transform_criteria = {
-            frame: criteria[frame].clone() for frame in tool_frames
-        }
+            self._constraint_tool_relative_transform_target = target.clone()
+            self._constraint_tool_relative_transform_criteria = {
+                frame: criteria[frame].clone() for frame in tool_frames
+            }
+        else:
+            self._constraint_tool_relative_transform_target.copy_(target)
+            for frame in tool_frames:
+                self._constraint_tool_relative_transform_criteria[frame].copy_(criteria[frame])
         self._apply_constraints_to_all_rollouts()
 
     def disable_tool_relative_transform_constraint(self) -> None:

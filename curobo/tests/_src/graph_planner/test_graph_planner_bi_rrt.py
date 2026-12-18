@@ -756,11 +756,26 @@ def test_relative_transform_constraint_is_routed_to_every_rrt_rollout_and_can_be
         assert routed_criteria["tool"] is not criteria["tool"]
         assert routed_criteria["tool"].enabled
 
+    stored_target = planner._constraint_tool_relative_transform_target
+    stored_criterion = planner._constraint_tool_relative_transform_criteria["tool"]
+    pointer = stored_target.position.data_ptr()
+    updated = target.clone()
+    updated.position[:, 1, 0] = 0.4
+    planner.update_tool_relative_transform_constraint(updated, criteria)
+    assert reset_calls == [True]
+    assert planner._constraint_tool_relative_transform_target is stored_target
+    assert stored_target.position.data_ptr() == pointer
+    assert planner._constraint_tool_relative_transform_criteria["tool"] is stored_criterion
+    torch.testing.assert_close(stored_target.position, updated.position)
+
     planner.disable_tool_relative_transform_constraint()
 
     for rollout, _ in expected_batches:
         disabled = rollout.criteria[-1]["tool_relative_transform_criteria"]
         assert not disabled["tool"].enabled
+
+    planner.update_tool_relative_transform_constraint(target, criteria)
+    assert planner._constraint_tool_relative_transform_criteria["tool"].enabled
 
 
 def test_combined_absolute_and_relative_rrt_goal_preserves_rollout_batch_size():

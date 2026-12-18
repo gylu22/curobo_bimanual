@@ -367,6 +367,21 @@ class SolverCore:
             Tuple of (goal_buffer, update_reference). update_reference is True when
             the buffer structure changed (new batch size, goal type change).
         """
+        if tool_relative_transform_target is not None:
+            rollouts = self.get_all_rollout_instances() + list(
+                self.additional_metrics_rollouts.values()
+            )
+            policies = set()
+            for rollout in rollouts:
+                costs = rollout.get_cost_component_by_name("tool_relative_transform")
+                policies.update(cost.config.symmetric for cost in costs if cost.enabled)
+                if not any(cost.enabled for cost in costs):
+                    log_and_raise(
+                        "tool_relative_transform_target requires an enabled "
+                        "tool_relative_transform_cfg in every solver rollout"
+                    )
+            if len(policies) > 1:
+                log_and_raise("All solver rollouts must use the same relative symmetric policy")
         goal_buffer, update_reference = self.goal_registry_manager.update_goal_buffer(
             solve_state=solve_state,
             goal_tool_poses=goal_tool_poses,

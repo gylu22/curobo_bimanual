@@ -23,6 +23,7 @@ from curobo._src.geom.collision.collision_scene import SceneCollision
 from curobo._src.rollout.goal_registry import GoalRegistry
 from curobo._src.rollout.metrics import RolloutMetrics
 from curobo._src.rollout.rollout_robot import RobotRollout
+from curobo._src.solver.metrics_pose_task import summarize_rollout_pose_task
 from curobo._src.solver.processor_trajopt_result import (
     TorchTrajOptResultProcessor,
     TrajOptResultCandidate,
@@ -365,13 +366,14 @@ class TrajOptSolver:
         self._dense_reference_progress.copy_(progress)
         self._dense_reference_counts.copy_(counts)
         rollout = self.additional_metrics_rollouts["interpolated_rollout"]
-        for cost in rollout.get_cost_component_by_name("tool_pose"):
-            if cost is not None:
-                cost.set_reference_samples(
-                    self._dense_reference_progress,
-                    self._dense_reference_counts,
-                    self.spline_layout.padding,
-                )
+        for name in ("tool_pose", "tool_relative_transform"):
+            for cost in rollout.get_cost_component_by_name(name):
+                if cost is not None:
+                    cost.set_reference_samples(
+                        self._dense_reference_progress,
+                        self._dense_reference_counts,
+                        self.spline_layout.padding,
+                    )
 
     def _validate_waypoint_layout(self) -> None:
         """Require a configured cubic spline and its unmodified native sample grid."""
@@ -883,11 +885,16 @@ class TrajOptSolver:
                 )
             timeopt_duration = duration.view(batch_size, num_seeds)
             timeopt_time = timer.stop()
+            final_metrics = timeopt.final_metrics
         else:
             interpolated, counts, _ = self.get_interpolated_trajectory(native)
             rollout = self.additional_metrics_rollouts["interpolated_rollout"]
             state = rollout.transition_model.compute_augmented_state(interpolated)
             final_metrics = rollout.compute_metrics_from_state(state)
+        pose_task_metrics = summarize_rollout_pose_task(
+            self.additional_metrics_rollouts["interpolated_rollout"],
+            final_metrics, counts, batch_size, num_seeds,
+        )
         result = self._result_processor.finalize(
             return_seeds,
             interpolated.view(batch_size, num_seeds, interpolated.shape[-2], self.action_dim),
@@ -908,6 +915,11 @@ class TrajOptSolver:
                 spline = spline._select((offsets + result.seed_rank).reshape(-1))
             result.spline_trajectory = spline
         result.timeopt_time = timeopt_time
+        result.pose_task_metrics = (
+            pose_task_metrics.select_seeds(result.seed_rank[:, :return_seeds])
+            if pose_task_metrics is not None and return_seeds != num_seeds
+            else pose_task_metrics
+        )
         masks = (
             self._timeopt.validation_masks
             if self.config.enable_timeopt

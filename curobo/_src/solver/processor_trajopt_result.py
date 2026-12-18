@@ -13,7 +13,7 @@ import torch
 
 # CuRobo
 from curobo import runtime as curobo_runtime
-from curobo._src.rollout.metrics import RolloutMetrics
+from curobo._src.rollout.metrics import PATH_VALIDITY_NAMES, RolloutMetrics
 from curobo._src.solver.solver_trajopt_result import TrajOptSolverResult
 from curobo._src.state.state_joint import JointState
 from curobo._src.state.state_joint_trajectory_ops import copy_joint_state_at_batch_seed_indices
@@ -1033,7 +1033,7 @@ class TorchTrajOptResultProcessor:
                 for name, values in zip(
                     rollout_metrics.convergence.names, rollout_metrics.convergence.values
                 ):
-                    if name == "tool_pose_path_valid":
+                    if name in PATH_VALIDITY_NAMES:
                         path_valid = path_valid & values.reshape(problem_count, -1).all(dim=-1)
         if candidate.interpolated_metrics is not None:
             interpolated_feasible = self._reduce_feasibility(

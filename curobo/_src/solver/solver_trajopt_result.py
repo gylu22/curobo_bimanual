@@ -16,6 +16,7 @@ from curobo._src.runtime import debug as debug_mode
 from curobo._src.solver.solver_base_result import BaseSolverResult
 from curobo._src.state.state_joint import JointState
 from curobo._src.trajectory.trajectory_spline import SplineTrajectory
+from curobo._src.types.metrics_pose_task import PoseTaskMetrics
 from curobo._src.state.state_joint_trajectory_ops import (
     copy_joint_state_at_batch_seed_indices,
     gather_joint_state_by_seed,
@@ -143,6 +144,8 @@ class TrajOptSolverResult(BaseSolverResult):
 
     #: Complete selected cubic paths and matching timing, flattened [batch*seeds].
     spline_trajectory: Optional[SplineTrajectory] = None
+    #: Physical dense-path summaries for the selected seeds; None for ordinary tasks.
+    pose_task_metrics: Optional[PoseTaskMetrics] = None
 
     def get_trajectory(
         self, batch_index: Optional[int] = None, seed_index: Optional[int] = None
@@ -175,6 +178,10 @@ class TrajOptSolverResult(BaseSolverResult):
 
     def copy_at_batch_indices(self, other: "TrajOptSolverResult", mask: torch.Tensor) -> None:
         """Extend base method to also copy interpolated trajectory fields."""
+        if (self.pose_task_metrics is None) != (other.pose_task_metrics is None):
+            log_and_raise("Cannot merge results with different pose task metrics availability")
+        if self.pose_task_metrics is not None and other.pose_task_metrics is not None:
+            self.pose_task_metrics.copy_at_batch_indices(other.pose_task_metrics, mask)
         super().copy_at_batch_indices(other, mask)
         if other.spline_trajectory is not None:
             if self.spline_trajectory is None:
@@ -249,6 +256,9 @@ class TrajOptSolverResult(BaseSolverResult):
                         f"base_clone.seed_rank: {base_clone.seed_rank} >= self.num_seeds: {self.num_seeds}"
                     )
         return TrajOptSolverResult(
+            pose_task_metrics=(
+                self.pose_task_metrics.clone() if self.pose_task_metrics is not None else None
+            ),
             spline_trajectory=(
                 self.spline_trajectory.clone() if self.spline_trajectory is not None else None
             ),
@@ -588,7 +598,7 @@ class TrajOptSolverResult(BaseSolverResult):
 
     @get_profiler_decorator("trajopt_solver_result/copy_successful_solutions")
     @get_torch_jit_decorator(only_valid_for_compile=True, slow_to_compile=True)
-    def copy_successful_solutions(self, other: TrajOptSolverResult):
+    def copy_successful_solutions(self, other: TrajOptSolverResult) -> None:
         """Copy successful solutions from other result to self.
 
         The result is assumed to have shape: (batch_size, num_seeds)
@@ -597,6 +607,13 @@ class TrajOptSolverResult(BaseSolverResult):
             log_and_raise("success is not set")
         if other.success is None:
             log_and_raise("other.success is not set")
+        if (self.pose_task_metrics is None) != (other.pose_task_metrics is None):
+            log_and_raise("Cannot merge results with different pose task metrics availability")
+        if self.pose_task_metrics is not None:
+            batch_indices, seed_indices = other.success.nonzero(as_tuple=True)
+            self.pose_task_metrics.copy_at_seed_indices(
+                other.pose_task_metrics, batch_indices, seed_indices
+            )
 
         if other.spline_trajectory is not None:
             if self.spline_trajectory is None:

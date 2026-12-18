@@ -25,6 +25,9 @@ from curobo._src.util.tensor_util import cat_sum
 from curobo._src.util.torch_util import get_profiler_decorator
 
 
+PATH_VALIDITY_NAMES = ("tool_pose_path_valid", "tool_relative_transform_path_valid")
+
+
 class CostCollectionSum(Function):
     @staticmethod
     def forward(ctx, *values: torch.Tensor):

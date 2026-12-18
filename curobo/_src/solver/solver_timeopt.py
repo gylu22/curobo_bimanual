@@ -10,7 +10,7 @@ import torch
 
 from curobo._src.motion.motion_trajectory_timeopt import TrajectoryTimeOpt
 from curobo._src.motion.motion_trajectory_timeopt_cfg import TrajectoryTimeOptCfg
-from curobo._src.rollout.metrics import RolloutMetrics
+from curobo._src.rollout.metrics import PATH_VALIDITY_NAMES, RolloutMetrics
 from curobo._src.state.state_joint import JointState
 from curobo._src.state.state_joint_ops import repeat_joint_state_seeds
 from curobo._src.types.control_space import ControlSpace
@@ -40,7 +40,7 @@ def trajectory_validation_masks(
             else:
                 dynamic = dynamic & valid
     for name, values in zip(metrics.convergence.names, metrics.convergence.values):
-        if name == "tool_pose_path_valid":
+        if name in PATH_VALIDITY_NAMES:
             path = path & values.reshape(lanes, -1).all(dim=-1)
     return {"path_valid": path, "collision_valid": collision, "limits_and_dynamics_valid": dynamic}
 
@@ -123,6 +123,7 @@ class TimeOptSolver:
                 dim=(-2, -1)
             )
         metrics = self.rollout.compute_metrics_from_state(state)
+        self.final_metrics = metrics
         feasible = metrics.feasible
         if isinstance(feasible, torch.Tensor):
             feasible = feasible.reshape(self.lanes, -1).all(dim=-1)

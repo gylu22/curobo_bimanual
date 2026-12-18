@@ -23,6 +23,7 @@ from curobo._src.geom.collision.collision_scene import SceneCollision, create_sc
 from curobo._src.robot.types.joint_limits import JointLimits
 from curobo._src.rollout.goal_registry import GoalRegistry
 from curobo._src.rollout.metrics import (
+    PATH_VALIDITY_NAMES,
     CostCollection,
     CostsAndConstraints,
     RolloutMetrics,
@@ -788,7 +789,7 @@ class RobotRollout:
         convergence = self._compute_convergence_metrics_impl(state, **kwargs)
         feasible = costs_and_constraints.get_feasible()
         for name, values in zip(convergence.names, convergence.values):
-            if name == "tool_pose_path_valid":
+            if name in PATH_VALIDITY_NAMES:
                 feasible = values & feasible
         return RolloutMetrics(
             costs_and_constraints=costs_and_constraints,

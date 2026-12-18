@@ -156,9 +156,12 @@ def _make_candidate(dt: torch.Tensor, action_offset: float = 0.0) -> TrajOptResu
     )
 
 
+@pytest.mark.parametrize(
+    "path_name", ["tool_pose_path_valid", "tool_relative_transform_path_valid"]
+)
 @pytest.mark.parametrize("dense", [False, True])
 def test_path_violation_rejects_seed_before_selection(
-    processor: TorchTrajOptResultProcessor, dense: bool
+    processor: TorchTrajOptResultProcessor, dense: bool, path_name: str
 ) -> None:
     """A good endpoint cannot hide an intermediate native or dense violation."""
     processor.update_batch_size(batch_size=1, num_seeds=2, return_seeds=1)
@@ -174,7 +177,7 @@ def test_path_violation_rejects_seed_before_selection(
         metrics = candidate.interpolated_metrics
     else:
         metrics = candidate.metrics
-    metrics.convergence.add(path_valid, "tool_pose_path_valid")
+    metrics.convergence.add(path_valid, path_name)
 
     processor.update(candidate)
 

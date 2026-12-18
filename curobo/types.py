@@ -46,6 +46,7 @@ from curobo._src.trajectory.trajectory_spline import (
 )
 from curobo._src.types.device_cfg import DeviceCfg
 from curobo._src.types.lidar import LidarObservation
+from curobo._src.types.metrics_pose_task import PoseTaskMetrics
 from curobo._src.types.pose import Pose
 from curobo._src.types.spline_layout import SplineLayout
 from curobo._src.types.target_tool_relative_transform import ToolRelativeTransformTarget
@@ -56,6 +57,7 @@ __all__ = [
     "RobotState",
     "Pose",
     "ToolPose",
+    "PoseTaskMetrics",
     "GoalToolPose",
     "ToolRelativeTransformTarget",
     "ToolRelativeTransformCriteria",
