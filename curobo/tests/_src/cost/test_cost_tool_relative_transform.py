@@ -87,6 +87,57 @@ def _evaluate_sum(
     return values.sum()
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+def test_relative_path_checks_middle_sample_and_ignores_dense_padding(device: str) -> None:
+    """Endpoint convergence cannot hide a broken relation in the valid path."""
+    device_cfg = DeviceCfg(device=torch.device(device), dtype=torch.float32)
+    frames = ["reference", "tool"]
+    cost = ToolRelativeTransformCost(
+        ToolRelativeTransformCostCfg(
+            weight=[2.0, 3.0],
+            reference_tool_frame="reference",
+            tool_frames=frames,
+            tool_relative_transform_criteria={
+                "tool": ToolRelativeTransformCriteria.rigid(
+                    position_tolerance=0.005,
+                    orientation_tolerance=0.02,
+                    device_cfg=device_cfg,
+                ),
+            },
+            enforce_path_tolerance=True,
+            device_cfg=device_cfg,
+        )
+    )
+    cost.setup_batch_tensors(1, 4)
+    position = torch.zeros((1, 4, 2, 3), **device_cfg.as_torch_dict())
+    position[:, :, 1, 0] = 1.0
+    position[:, 1, 1, 0] += 0.1
+    position[:, 3] = torch.nan
+    quaternion = torch.zeros((1, 4, 2, 4), **device_cfg.as_torch_dict())
+    quaternion[..., 0] = 1.0
+    poses = ToolPose(frames, position, quaternion)
+    target = ToolRelativeTransformTarget(
+        reference_tool_frame="reference",
+        tool_frames=frames,
+        position=position[:, 0].clone(),
+        quaternion=quaternion[:, 0].clone(),
+    )
+    cost.set_reference_samples(
+        torch.zeros((1, 4), **device_cfg.as_torch_dict()),
+        torch.tensor([3], device=device_cfg.device, dtype=torch.int32),
+        0,
+    )
+    _, linear, angular = cost.forward(
+        poses, target, torch.zeros((1, 1), device=device_cfg.device, dtype=torch.int32)
+    )
+    assert cost.get_path_feasibility(linear, angular, poses).tolist() == [
+        [True, False, True, True]
+    ]
+    # A broken reference quaternion also invalidates an active relation.
+    quaternion[:, 0, 0] = 0.0
+    assert not bool(cost.get_path_feasibility(linear, angular, poses)[0, 0])
+
+
 def test_relative_cost_matches_simple_scalar_value_and_distances() -> None:
     """The cost reports one relation and leaves the reference slot at zero."""
     device_cfg = DeviceCfg(device=torch.device("cpu"), dtype=torch.float32)
@@ -347,3 +398,145 @@ def test_relative_cost_cuda_kernel_smoke() -> None:
     torch.testing.assert_close(values.cpu(), torch.tensor([[[0.0, 1.0]]]))
     torch.testing.assert_close(position_distance.cpu(), torch.tensor([[[0.0, 1.0]]]))
     torch.testing.assert_close(rotation_distance.cpu(), torch.zeros((1, 1, 2)))
+
+
+@pytest.mark.parametrize('device', ['cpu', 'cuda:0'])
+@pytest.mark.parametrize('position_peak, angle_peak, accepted', [
+    (0.0029995, 0., True), (0.00300044, 0., False),
+    (0., 0.01999, True), (0., 0.02001, False),
+])
+def test_physical_boundary_matches_acceptance_and_raw_summary(
+    device: str, position_peak: float, angle_peak: float, accepted: bool,
+) -> None:
+    """Strict physical tolerances agree with raw dense metrics near 3 mm / 0.02 rad."""
+    from curobo._src.solver.metrics_pose_task import compute_pose_task_metrics
+
+    cfg = DeviceCfg(device=torch.device(device), dtype=torch.float32)
+    criterion = ToolRelativeTransformCriteria.rigid(
+        position_tolerance=0.003, orientation_tolerance=0.02, device_cfg=cfg,
+    )
+    cost = ToolRelativeTransformCost(ToolRelativeTransformCostCfg(
+        weight=[2.,3.], reference_tool_frame='ref', tool_frames=['ref','tool'],
+        tool_relative_transform_criteria={'tool': criterion}, enforce_path_tolerance=True,
+        device_cfg=cfg,
+    ))
+    cost.setup_batch_tensors(1,4)
+    position = torch.zeros((1,4,2,3), **cfg.as_torch_dict())
+    quaternion = torch.zeros((1,4,2,4), **cfg.as_torch_dict())
+    quaternion[...,0] = 1.
+    target = ToolRelativeTransformTarget('ref',['ref','tool'],position[:,0].clone(),
+                                         quaternion[:,0].clone())
+    position[0,1,1,0] = position_peak
+    quaternion[0,1,1,0] = math.cos(angle_peak/2)
+    quaternion[0,1,1,3] = math.sin(angle_peak/2)
+    position[:,3] = torch.nan
+    quaternion[:,3] = torch.nan
+    poses = ToolPose(['ref','tool'],position,quaternion)
+    counts = torch.tensor([3],device=cfg.device,dtype=torch.int32)
+    cost.set_reference_samples(torch.zeros((1,4),**cfg.as_torch_dict()),counts,0)
+    indices = torch.zeros((1,1),device=cfg.device,dtype=torch.int32)
+    _,linear,angular = cost.forward(poses,target,indices)
+    assert cost.get_path_feasibility(linear,angular,poses).tolist() == [[True,accepted,True,True]]
+    summary = compute_pose_task_metrics(
+        tool_poses=poses, valid_steps=counts, batch_size=1, num_seeds=1,
+        relative_target=target, relative_target_indices=indices, relative_criteria={'tool':criterion},
+    )
+    assert float(summary.max_relative_position_error.max()) == pytest.approx(position_peak,abs=1e-8)
+    assert float(summary.max_relative_rotation_error.max()) == pytest.approx(angle_peak,abs=1e-7)
+
+
+def test_reference_inversion_couples_translation_to_orientation_residual() -> None:
+    """Document why equal per-reference tolerances are not symmetric under inversion."""
+    cfg = DeviceCfg(device=torch.device('cpu'), dtype=torch.float32)
+    position = torch.zeros((1,1,2,3), **cfg.as_torch_dict())
+    position[0,0,1,0] = 1.
+    desired_q = torch.zeros((1,1,2,4), **cfg.as_torch_dict())
+    desired_q[...,0] = 1.
+    desired = ToolPose(['a','b'],position.clone(),desired_q.clone())
+    actual_q = desired_q.clone()
+    actual_q[0,0,1] = torch.tensor([math.cos(0.005),0.,0.,math.sin(0.005)])
+    actual = ToolPose(['a','b'],position,actual_q)
+    accepted = []
+    for reference, follower in [('a','b'),('b','a')]:
+        target = ToolRelativeTransformTarget.from_tool_pose(desired,reference)
+        cost = ToolRelativeTransformCost(ToolRelativeTransformCostCfg(
+            weight=[2.,3.], reference_tool_frame=reference,tool_frames=['a','b'],
+            enforce_path_tolerance=True, device_cfg=cfg,
+            tool_relative_transform_criteria={follower:ToolRelativeTransformCriteria.rigid(
+                position_tolerance=0.003,orientation_tolerance=0.02,device_cfg=cfg)},
+        ))
+        cost.setup_batch_tensors(1,1)
+        _,linear,angular=cost.forward(actual,target,torch.zeros((1,1),dtype=torch.int32))
+        accepted.append(bool(cost.get_path_feasibility(linear,angular,actual).all()))
+    assert accepted == [True,False]
+
+
+@pytest.mark.parametrize('device', ['cpu', 'cuda:0'])
+def test_symmetric_cost_is_reference_invariant_and_differentiable(device: str) -> None:
+    cfg = DeviceCfg(device=torch.device(device),dtype=torch.float32)
+    p = torch.zeros((1,1,2,3),**cfg.as_torch_dict()); p[0,0,1,0]=1.
+    q = torch.zeros((1,1,2,4),**cfg.as_torch_dict());q[...,0]=1.
+    desired = ToolPose(['a','b'],p.clone(),q.clone())
+    q[0,0,1] = q.new_tensor([math.cos(0.005),0.,0.,math.sin(0.005)])
+    values=[]; gradients=[]
+    for reference,follower in [('a','b'),('b','a')]:
+        cost=ToolRelativeTransformCost(ToolRelativeTransformCostCfg(
+            weight=[2.,3.],reference_tool_frame=reference,tool_frames=['a','b'],
+            symmetric=True,enforce_path_tolerance=True,device_cfg=cfg,
+            tool_relative_transform_criteria={follower:ToolRelativeTransformCriteria.rigid(
+                position_tolerance=0.003,orientation_tolerance=0.02,device_cfg=cfg)},
+        ))
+        cost.setup_batch_tensors(1,1)
+        target=ToolRelativeTransformTarget.from_tool_pose(desired,reference)
+        cp,cq=p.clone().requires_grad_(),q.clone().requires_grad_()
+        poses=ToolPose(['a','b'],cp,cq)
+        value,linear,angular=cost.forward(poses,target,torch.zeros((1,1),device=cfg.device,dtype=torch.int32))
+        assert not bool(cost.get_path_feasibility(linear,angular,poses).all())
+        value.sum().backward()
+        values.append(value.sum().detach());gradients.append((cp.grad.clone(),cq.grad.clone()))
+    torch.testing.assert_close(values[0],values[1])
+    for i in (0,1): torch.testing.assert_close(gradients[0][i],gradients[1][i],atol=1e-6,rtol=1e-4)
+    assert gradients[0][1].abs().sum()>0
+    # Finite difference against the summed symmetric objective, in float32.
+    epsilon=1e-4
+    plus=p.clone();minus=p.clone()
+    plus[0,0,0,1]+=epsilon;minus[0,0,0,1]-=epsilon
+    index=torch.zeros((1,1),device=cfg.device,dtype=torch.int32)
+    upper=cost.forward(ToolPose(['a','b'],plus,q),target,index)[0].sum().clone()
+    lower=cost.forward(ToolPose(['a','b'],minus,q),target,index)[0].sum().clone()
+    estimate=(upper-lower)/(2*epsilon)
+    torch.testing.assert_close(estimate,gradients[1][0][0,0,0,1],atol=1e-5,rtol=1e-2)
+
+
+def test_symmetric_cuda_graph_replays_target_and_criteria_updates() -> None:
+    cfg=DeviceCfg(device=torch.device('cuda:0'),dtype=torch.float32)
+    criterion=ToolRelativeTransformCriteria.rigid(position_tolerance=0.003,
+                                                 orientation_tolerance=0.02,device_cfg=cfg)
+    cost=ToolRelativeTransformCost(ToolRelativeTransformCostCfg(
+        weight=[2.,3.],reference_tool_frame='a',tool_frames=['a','b'],symmetric=True,
+        enforce_path_tolerance=True,device_cfg=cfg,tool_relative_transform_criteria={'b':criterion},
+    ))
+    cost.setup_batch_tensors(1,1)
+    p=torch.zeros((1,1,2,3),**cfg.as_torch_dict());p[0,0,1,0]=1.
+    q=torch.zeros((1,1,2,4),**cfg.as_torch_dict());q[...,0]=1.
+    desired=ToolPose(['a','b'],p.clone(),q.clone())
+    target=ToolRelativeTransformTarget.from_tool_pose(desired,'a')
+    q[0,0,1]=q.new_tensor([math.cos(0.005),0.,0.,math.sin(0.005)])
+    poses=ToolPose(['a','b'],p,q)
+    indices=torch.zeros((1,1),device=cfg.device,dtype=torch.int32)
+    def evaluate() -> torch.Tensor:
+        _,linear,angular=cost.forward(poses,target,indices)
+        return cost.get_path_feasibility(linear,angular,poses)
+    stream=torch.cuda.Stream();stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3): evaluate()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph=torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph): captured=evaluate()
+    graph.replay();assert not bool(captured.all())
+    q[0,0,1].copy_(q.new_tensor([1.,0.,0.,0.]))
+    graph.replay();assert bool(captured.all())
+    target.position[0,1,0] += 0.02
+    graph.replay();assert not bool(captured.all())
+    cost.update_tool_relative_transform_criteria({'b':ToolRelativeTransformCriteria.disabled(device_cfg=cfg)})
+    graph.replay();assert bool(captured.all())

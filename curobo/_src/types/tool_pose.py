@@ -15,6 +15,8 @@ from typing import Dict, List, Optional, Sequence, Union
 
 import torch
 
+from curobo._src.geom.quaternion import quat_multiply
+from curobo._src.geom.transform import torch_quaternion_to_matrix
 from curobo._src.types.pose import Pose
 from curobo._src.util.logging import log_and_raise
 
@@ -35,6 +37,69 @@ class ToolPose(Sequence):
 
     #: Quaternion tensor ``[batch, horizon, num_links, 4]`` (wxyz).
     quaternion: torch.Tensor
+
+    @classmethod
+    def from_grasps(
+        cls,
+        grasps: Dict[str, Pose],
+        *,
+        planning_from_source: Optional[Pose] = None,
+        source_from_object: Optional[Pose] = None,
+        grasp_from_tcp: Optional[Dict[str, Pose]] = None,
+    ) -> ToolPose:
+        """Convert named single-grasp poses into planning-frame TCPs [1,1,L,3/4].
+
+        Grasps are in the source frame, or object-local when source_from_object
+        is supplied. Omitted transforms are identity. Dictionary order defines L.
+        Each transform maps coordinates from its suffix frame into its prefix frame.
+        """
+        names = list(grasps)
+        if not names or any(not isinstance(name, str) or not name.strip() for name in names):
+            log_and_raise("Grasps require nonempty tool names")
+        if grasp_from_tcp is not None and set(grasp_from_tcp) != set(names):
+            log_and_raise("TCP offset names must match grasp names")
+        first = grasps[names[0]]
+        if not isinstance(first, Pose) or first.position is None:
+            log_and_raise("Grasps require Pose inputs")
+        device = first.position.device
+
+        def checked(value: Pose) -> Pose:
+            if not isinstance(value, Pose):
+                log_and_raise("Grasp transforms must be Pose inputs")
+            pos, quat = value.position, value.quaternion
+            for tensor, size in ((pos, 3), (quat, 4)):
+                if (tensor is None or tensor.shape != (1, size) or tensor.device != device
+                        or tensor.dtype != torch.float32 or not bool(torch.isfinite(tensor).all())):
+                    log_and_raise("Expected finite float32 grasp poses [1,3/4] on one device")
+            norm = quat.norm()
+            if not bool(torch.isfinite(norm) & (norm > 1e-7)):
+                log_and_raise("Invalid grasp quaternion norm")
+            return Pose(position=pos.clone(), quaternion=quat / norm)
+
+        def compose(parent: Pose, child: Pose) -> Pose:
+            rotation = torch_quaternion_to_matrix(parent.quaternion)
+            return Pose(
+                position=parent.position + (rotation @ child.position.unsqueeze(-1)).squeeze(-1),
+                quaternion=quat_multiply(parent.quaternion, child.quaternion),
+            )
+
+        prefix = checked(planning_from_source) if planning_from_source is not None else None
+        if source_from_object is not None:
+            obj = checked(source_from_object)
+            prefix = obj if prefix is None else compose(prefix, obj)
+        tools = []
+        for name in names:
+            tool = checked(grasps[name])
+            if prefix is not None:
+                tool = compose(prefix, tool)
+            if grasp_from_tcp is not None:
+                tool = compose(tool, checked(grasp_from_tcp[name]))
+            tools.append(tool)
+        return cls(
+            tool_frames=names,
+            position=torch.stack([tool.position for tool in tools], dim=1).unsqueeze(1),
+            quaternion=torch.stack([tool.quaternion for tool in tools], dim=1).unsqueeze(1),
+        )
 
     def __post_init__(self):
         if self.position.ndim != 4:

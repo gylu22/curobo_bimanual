@@ -24,6 +24,11 @@ class ToolRelativeTransformCostCfg(BaseCostCfg):
 
     class_type: Type[ToolRelativeTransformCost] = ToolRelativeTransformCost
     reference_tool_frame: Optional[str] = None
+    #: Reject trajectories if any valid sample exceeds an enabled relation's deadband.
+    #: False preserves soft-cost/terminal-convergence behavior for existing tasks.
+    enforce_path_tolerance: bool = field(default=False, kw_only=True)
+    #: Sum forward/reverse rigid costs and require both deadbands, for exactly two tools.
+    symmetric: bool = field(default=False, kw_only=True)
     tool_frames: Optional[List[str]] = None
     default_tool_relative_transform_criteria: Optional[
         Union[ToolRelativeTransformCriteria, Dict[str, Any]]
@@ -104,6 +109,8 @@ class ToolRelativeTransformCostCfg(BaseCostCfg):
             convert_to_binary=self.convert_to_binary,
             use_grad_input=False,
             reference_tool_frame=self.reference_tool_frame,
+            enforce_path_tolerance=self.enforce_path_tolerance,
+            symmetric=self.symmetric,
             tool_frames=self.tool_frames.copy() if self.tool_frames is not None else None,
             default_tool_relative_transform_criteria=(
                 self.default_tool_relative_transform_criteria.clone()
@@ -133,6 +140,8 @@ class ToolRelativeTransformCostCfg(BaseCostCfg):
                 f"{sorted(unknown_frames)}"
             )
 
+        if self.symmetric and len(tool_frames) != 2:
+            log_and_raise("Symmetric relative transforms require exactly two tool frames")
         existing = self.tool_relative_transform_criteria
         self.tool_frames = list(tool_frames)
         self.tool_relative_transform_criteria = {

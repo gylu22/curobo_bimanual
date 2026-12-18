@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for relative tool-transform criteria and configuration ownership."""
 
+import math
+
 # Third Party
 import pytest
 import torch
@@ -61,6 +63,17 @@ def test_criteria_factories_and_copy_are_canonical(device_cfg: DeviceCfg) -> Non
     assert torch.any(rigid.position_projector != 0.0)
     disabled.copy_(orientation)
     torch.testing.assert_close(disabled.rotation_projector, torch.eye(3))
+
+
+def test_rigid_criteria_convert_physical_angle_tolerance(device_cfg: DeviceCfg) -> None:
+    """Public angle tolerances use radians rather than quaternion residual units."""
+    criteria = ToolRelativeTransformCriteria.rigid(
+        position_tolerance=0.003, orientation_tolerance=0.4, device_cfg=device_cfg
+    )
+    torch.testing.assert_close(criteria.tolerance, torch.tensor([0.003, 2 * math.sin(0.2)]))
+    for angle in (-0.1, float("nan"), math.pi + 0.1):
+        with pytest.raises(ValueError, match="orientation_tolerance"):
+            ToolRelativeTransformCriteria.rigid(orientation_tolerance=angle, device_cfg=device_cfg)
 
 
 def test_stacked_criteria_update_refreshes_derived_enable_bit(device_cfg: DeviceCfg) -> None:
@@ -149,6 +162,7 @@ def test_config_clone_deep_copies_owned_criteria(device_cfg: DeviceCfg) -> None:
     """Cloning preserves configuration while separating mutable tensors."""
     config = ToolRelativeTransformCostCfg(
         weight=[2.0, 3.0],
+        enforce_path_tolerance=True,
         reference_tool_frame="reference",
         tool_frames=["reference", "tool"],
         tool_relative_transform_criteria={
@@ -159,6 +173,7 @@ def test_config_clone_deep_copies_owned_criteria(device_cfg: DeviceCfg) -> None:
 
     cloned = config.clone()
 
+    assert cloned.enforce_path_tolerance
     assert cloned.reference_tool_frame == config.reference_tool_frame
     assert cloned.tool_frames == config.tool_frames
     assert cloned.tool_frames is not config.tool_frames
@@ -167,3 +182,15 @@ def test_config_clone_deep_copies_owned_criteria(device_cfg: DeviceCfg) -> None:
         cloned.tool_relative_transform_criteria["tool"].position_projector.data_ptr()
         != config.tool_relative_transform_criteria["tool"].position_projector.data_ptr()
     )
+
+
+def test_symmetric_clone_and_topology_restrictions(device_cfg: DeviceCfg) -> None:
+    cfg=ToolRelativeTransformCostCfg(weight=[1.,1.],reference_tool_frame='a',
+                                    tool_frames=['a','b'],symmetric=True,device_cfg=device_cfg)
+    assert cfg.clone().symmetric
+    with pytest.raises(ValueError,match='exactly two'):
+        ToolRelativeTransformCostCfg(weight=[1.,1.],reference_tool_frame='a',
+                                      tool_frames=['a','b','c'],symmetric=True,device_cfg=device_cfg)
+    cfg.tool_relative_transform_criteria['b']=ToolRelativeTransformCriteria.track_position(device_cfg=device_cfg)
+    with pytest.raises(ValueError,match='rigid'):
+        ToolRelativeTransformCost(cfg)

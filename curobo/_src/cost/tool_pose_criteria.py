@@ -7,7 +7,7 @@ from __future__ import annotations
 # Standard Library
 from dataclasses import InitVar, dataclass, field
 from enum import IntEnum
-from math import isfinite
+from math import isfinite, pi, sin
 from typing import ClassVar, Dict, List, Optional, Sequence, Tuple, Union
 
 # Third Party
@@ -570,6 +570,50 @@ class ToolPoseCriteria:
             rpy=rpy,
             non_terminal_scale=non_terminal_scale,
             error_frame=error_frame,
+            device_cfg=device_cfg,
+        )
+
+    @staticmethod
+    def hold_orientation(
+        *,
+        orientation_tolerance: float,
+        position_tolerance: float = 0.005,
+        free_rotation_axis: Optional[DirectionLike] = None,
+        device_cfg: DeviceCfg = DeviceCfg(),
+    ) -> ToolPoseCriteria:
+        """Hold the supplied goal orientation along the path, with free translation.
+
+        Tolerances are meters and radians. An optional nonzero axis in the
+        planning frame leaves rotation about that axis free along the path.
+        To maintain an object axis upright, supply a goal orientation that maps
+        that object/tool-local axis to ``free_rotation_axis``. The terminal
+        sample still tracks the complete goal pose, including axial rotation.
+        Without a free axis, the goal orientation must match the initial
+        orientation when preserving the initial attitude.
+        """
+        if not isfinite(position_tolerance) or position_tolerance < 0.0:
+            log_and_raise("position_tolerance must be finite and nonnegative")
+        if not isfinite(orientation_tolerance) or not 0.0 <= orientation_tolerance <= pi:
+            log_and_raise("orientation_tolerance must be finite and in [0, pi] radians")
+        identity = torch.eye(3, **device_cfg.as_torch_dict())
+        rotation = (
+            identity
+            if free_rotation_axis is None
+            else _direction_to_orthogonal_projector(
+                free_rotation_axis, "free_rotation_axis", device_cfg
+            )
+        )
+        angular_deadband = 2.0 * sin(orientation_tolerance / 2.0)
+        return ToolPoseCriteria(
+            terminal_position_projector=identity,
+            terminal_rotation_projector=identity,
+            path_position_projector=torch.zeros_like(identity),
+            path_rotation_projector=rotation,
+            terminal_tolerance=[position_tolerance, angular_deadband],
+            path_tolerance=[0.0, angular_deadband],
+            enforce_path_tolerance=True,
+            enforce_terminal_tolerance=True,
+            error_frame=PoseErrorFrame.WORLD,
             device_cfg=device_cfg,
         )
 

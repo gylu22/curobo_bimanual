@@ -208,12 +208,14 @@ class ToolPoseCost(BaseCost):
     def update_tool_pose_criteria(
         self,
         tool_pose_criteria: Dict[str, ToolPoseCriteria],
-    ):
+    ) -> None:
         """Update selected per-link criteria in the existing stacked buffers."""
         self._stacked_tool_pose_criteria.update_tool_pose_criteria(
             tool_pose_criteria=tool_pose_criteria,
         )
         self._refresh_pose_metric_buffers()
+        for frame, criteria in tool_pose_criteria.items():
+            self.config.tool_pose_criteria[frame].copy_(criteria)
 
     def get_path_feasibility(
         self,

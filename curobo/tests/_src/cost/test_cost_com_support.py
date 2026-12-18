@@ -18,6 +18,7 @@ from curobo._src.cost.cost_com_support_cfg import ComSupportCostCfg
 from curobo._src.robot.kinematics.kinematics import Kinematics
 from curobo._src.robot.kinematics.kinematics_cfg import KinematicsCfg
 from curobo._src.rollout.cost_manager.cost_manager_robot_cfg import RobotCostManagerCfg
+from curobo._src.rollout.metrics import CostCollection, CostsAndConstraints
 from curobo._src.rollout.rollout_robot import RobotRollout
 from curobo._src.rollout.rollout_robot_cfg import RobotRolloutCfg
 from curobo._src.state.state_joint import JointState
@@ -320,3 +321,30 @@ def test_com_support_cuda_graph_replay(cuda_device_cfg: DeviceCfg) -> None:
     assert torch.all(val_tight > val_wide)
     expected = 25.0 * (0.05**2) + 1.0 * (0.15**2)
     assert torch.allclose(val_tight, torch.full_like(val_tight, expected), atol=1e-5)
+
+
+@pytest.mark.parametrize("binary", [False, True])
+def test_com_constraint_rejects_middle_sample_and_guides_projection(
+    cuda_device_cfg: DeviceCfg, binary: bool,
+) -> None:
+    """A valid endpoint cannot hide a support violation along the path."""
+    cost = ComSupportCost(ComSupportCostCfg(
+        weight=5000.0, support_bounds=[-0.2, 0.2, -0.1, 0.1], margin=0.02,
+        center_weight=0.0, convert_to_binary=binary, device_cfg=cuda_device_cfg,
+    ))
+    cost.setup_batch_tensors(batch_size=1, horizon=3)
+    com = cuda_device_cfg.to_device([
+        [[0.0, 0.0, 1.0, 10.0], [0.19, 0.0, 1.0, 10.0], [0.0, 0.0, 1.0, 10.0]],
+    ]).requires_grad_(True)
+    values = cost.forward(com)
+    constraints = CostsAndConstraints(constraints=CostCollection(
+        names=["com_support"], values=[values],
+    ))
+    assert constraints.get_feasible(sum_horizon=False).tolist() == [[True, False, True]]
+    assert not bool(constraints.get_feasible(sum_horizon=True).all())
+    if not binary:
+        # The RRT projection minimizes strict constraint residuals. Binary costs
+        # are suitable for acceptance, but smooth costs must guide projection.
+        values.square().sum().backward()
+        assert com.grad[0, 1, 0] > 0.0
+        assert torch.count_nonzero(com.grad[:, [0, 2]]) == 0

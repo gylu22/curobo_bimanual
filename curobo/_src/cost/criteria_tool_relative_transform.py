@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 # Standard Library
+import math
 from dataclasses import dataclass
 from typing import ClassVar, Dict, Tuple
 
@@ -30,6 +31,7 @@ class ToolRelativeTransformCriteria:
     rotation_projector: TensorLike | None = None
     position_axis_scale: TensorLike | None = None
     rotation_axis_scale: TensorLike | None = None
+    #: Deadbands in projected position and quaternion-vector residual units.
     tolerance: TensorLike | None = None
     device_cfg: DeviceCfg = DeviceCfg()
 
@@ -115,9 +117,21 @@ class ToolRelativeTransformCriteria:
         return self
 
     @staticmethod
-    def rigid(*, device_cfg: DeviceCfg = DeviceCfg()) -> ToolRelativeTransformCriteria:
-        """Constrain the complete relative position and orientation."""
-        return ToolRelativeTransformCriteria(device_cfg=device_cfg)
+    def rigid(
+        *,
+        position_tolerance: float = 0.0,
+        orientation_tolerance: float = 0.0,
+        device_cfg: DeviceCfg = DeviceCfg(),
+    ) -> ToolRelativeTransformCriteria:
+        """Constrain the full transform with tolerances in meters and radians."""
+        if not math.isfinite(position_tolerance) or position_tolerance < 0.0:
+            log_and_raise("position_tolerance must be finite and nonnegative")
+        if not math.isfinite(orientation_tolerance) or not 0.0 <= orientation_tolerance <= math.pi:
+            log_and_raise("orientation_tolerance must be finite and in [0, pi] radians")
+        return ToolRelativeTransformCriteria(
+            tolerance=[position_tolerance, 2.0 * math.sin(orientation_tolerance / 2.0)],
+            device_cfg=device_cfg,
+        )
 
     @staticmethod
     def track_position(*, device_cfg: DeviceCfg = DeviceCfg()) -> ToolRelativeTransformCriteria:

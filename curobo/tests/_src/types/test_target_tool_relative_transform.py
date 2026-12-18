@@ -8,7 +8,53 @@ import pytest
 import torch
 
 # CuRobo
-from curobo.types import ToolPose, ToolRelativeTransformTarget
+from curobo.types import Pose, ToolPose, ToolRelativeTransformTarget
+
+
+@pytest.mark.parametrize("groups", [1, 2])
+def test_reference_goal_preserves_relative_geometry(groups: int) -> None:
+    """A common nonidentity rotation rotates the offset, including broadcast groups."""
+    target = ToolRelativeTransformTarget(
+        reference_tool_frame="ref", tool_frames=["other", "ref"],
+        position=torch.tensor([[[1.0, 0.0, 0.0], [0.0, 0.0, 0.0]]]).repeat(groups, 1, 1),
+        quaternion=torch.tensor([[[1.0, 0.0, 0.0, 0.0]]]).repeat(groups, 2, 1),
+    )
+    reference = Pose(
+        position=torch.tensor([[0.3, -0.2, 0.5], [0.4, -0.1, 0.2]]),
+        quaternion=torch.tensor([[0.7071068, 0.0, 0.0, 0.7071068]]).repeat(2, 1),
+    )
+    original = reference.position.clone()
+    goal = target.goal_from_reference_pose(reference)
+    torch.testing.assert_close(goal.position[:, 0, 0, 0], original + torch.tensor([0.0, 1.0, 0.0]))
+    torch.testing.assert_close(goal.position[:, 0, 1, 0], original)
+    recovered = ToolRelativeTransformTarget.from_tool_pose(ToolPose(
+        tool_frames=goal.tool_frames, position=goal.position[..., 0, :],
+        quaternion=goal.quaternion[..., 0, :],
+    ), "ref")
+    torch.testing.assert_close(recovered.position, target.position.expand(2, -1, -1))
+    torch.testing.assert_close(reference.position, original)
+
+
+@pytest.mark.parametrize("invalid", ["groups", "identity", "nan", "zero", "dtype"])
+def test_reference_goal_rejects_invalid_inputs(invalid: str) -> None:
+    target = ToolRelativeTransformTarget.from_tool_pose(_make_tool_pose(), "reference")
+    reference = Pose(
+        position=torch.zeros(2, 3),
+        quaternion=torch.tensor([[1.0, 0.0, 0.0, 0.0]]).repeat(2, 1),
+    )
+    if invalid == "groups":
+        reference.position = torch.zeros(3, 3)
+        reference.quaternion = reference.quaternion[:1].repeat(3, 1)
+    elif invalid == "identity":
+        target.position[:, 0, 0] = 1.0
+    elif invalid == "nan":
+        reference.position.fill_(torch.nan)
+    elif invalid == "zero":
+        reference.quaternion.zero_()
+    else:
+        reference.quaternion = reference.quaternion.to(torch.float16)
+    with pytest.raises(ValueError):
+        target.goal_from_reference_pose(reference)
 
 
 def _make_target(
@@ -460,3 +506,31 @@ def test_target_copy_rejects_incompatible_metadata_or_shape(mismatch: str) -> No
 
     with pytest.raises(ValueError, match=error_match):
         target.copy_(source)
+
+
+def test_grasp_inputs_match_with_sensor_and_tcp_offsets() -> None:
+    """Compare two perception conventions against known planning-frame coordinates."""
+    turn = Pose.from_list([1, 2, 3, 0.7071068, 0, 0, 0.7071068])
+    obj = Pose.from_list([0, 1, 0, 0.7071068, 0, 0, 0.7071068])
+    offsets = {"a": Pose.from_list([0.1, 0, 0, 1, 0, 0, 0]),
+               "b": Pose.from_list([0, 0.2, 0, 0, 1, 0, 0])}
+    direct = ToolPose.from_grasps(
+        {"b": obj, "a": Pose.from_list([0, 2, 0, 0.7071068, 0, 0, 0.7071068])},
+        planning_from_source=turn, grasp_from_tcp=offsets,
+    )
+    derived = ToolPose.from_grasps(
+        {"b": Pose.from_list([0, 0, 0, 1, 0, 0, 0]),
+         "a": Pose.from_list([1, 0, 0, 1, 0, 0, 0])},
+        planning_from_source=turn, source_from_object=obj, grasp_from_tcp=offsets,
+    )
+    expected = direct.position.new_tensor([[[[0, 1.8, 3], [-1.1, 2, 3]]]])
+    torch.testing.assert_close(direct.position, expected)
+    torch.testing.assert_close(derived.position, expected)
+    goals = []
+    for tools in (direct, derived):
+        relation = ToolRelativeTransformTarget.from_tool_pose(tools, "a")
+        goals.append(relation.goal_from_reference_pose(turn))
+    torch.testing.assert_close(goals[0].position, goals[1].position)
+    torch.testing.assert_close(goals[0].quaternion, goals[1].quaternion)
+    with pytest.raises(ValueError, match="names"):
+        ToolPose.from_grasps({"a": obj}, grasp_from_tcp=offsets)

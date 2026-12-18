@@ -3,6 +3,7 @@
 """Tests for projector-backed tool-pose criteria."""
 
 # Standard Library
+import math
 from dataclasses import fields
 
 # Third Party
@@ -32,6 +33,25 @@ def _identity(device_cfg: DeviceCfg) -> torch.Tensor:
 
 def _zero(device_cfg: DeviceCfg) -> torch.Tensor:
     return torch.zeros((3, 3), **device_cfg.as_torch_dict())
+
+
+@pytest.mark.parametrize("angle", [-0.1, float("nan"), float("inf"), math.pi + 0.1])
+def test_orientation_hold_rejects_invalid_angle(angle: float, device_cfg: DeviceCfg) -> None:
+    """Angular deadbands use finite physical angles in [0, pi]."""
+    with pytest.raises(ValueError, match="orientation_tolerance"):
+        ToolPoseCriteria.hold_orientation(orientation_tolerance=angle, device_cfg=device_cfg)
+
+
+def test_orientation_hold_rejects_zero_axis_and_invalid_position(device_cfg: DeviceCfg) -> None:
+    """The free rotation must name a direction and endpoint tolerance must be valid."""
+    with pytest.raises(ValueError, match="nonzero"):
+        ToolPoseCriteria.hold_orientation(
+            orientation_tolerance=0.02, free_rotation_axis=[0.0, 0.0, 0.0], device_cfg=device_cfg
+        )
+    with pytest.raises(ValueError, match="position_tolerance"):
+        ToolPoseCriteria.hold_orientation(
+            orientation_tolerance=0.02, position_tolerance=-0.01, device_cfg=device_cfg
+        )
 
 
 def test_default_criteria_uses_only_canonical_storage(device_cfg: DeviceCfg):

@@ -23,6 +23,79 @@ from curobo._src.types.tool_pose import GoalToolPose, ToolPose
 from curobo._src.util.warp import init_warp
 
 
+def test_orientation_hold_allows_only_the_selected_axial_rotation(device_cfg: DeviceCfg) -> None:
+    """Projected rotation matches physical tilt, including large yaw and inversion."""
+    tolerance = 0.02
+    direction = device_cfg.to_device([0.0, -1.0, 0.0])
+    criterion = ToolPoseCriteria.hold_orientation(
+        orientation_tolerance=tolerance,
+        free_rotation_axis=direction,
+        device_cfg=device_cfg,
+    )
+    cost = ToolPoseCost(
+        ToolPoseCostCfg(
+            weight=[1.0, 1.0],
+            tool_frames=["tool"],
+            tool_pose_criteria={"tool": criterion},
+            device_cfg=device_cfg,
+        )
+    )
+    yaws = device_cfg.to_device([0.0, math.pi, -math.pi, 2.8, 2.8, 1.1])
+    tilts = device_cfg.to_device([0.0, 0.0, 0.0, 0.01, 0.03, math.pi])
+    target = device_cfg.to_device([math.sqrt(0.5), math.sqrt(0.5), 0.0, 0.0])
+
+    def multiply(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        a, b = torch.broadcast_tensors(a, b)
+        return torch.cat(
+            (
+                a[..., :1] * b[..., :1] - (a[..., 1:] * b[..., 1:]).sum(-1, keepdim=True),
+                a[..., :1] * b[..., 1:] + b[..., :1] * a[..., 1:]
+                + torch.linalg.cross(a[..., 1:], b[..., 1:]),
+            ),
+            dim=-1,
+        )
+
+    yaw_q = torch.cat(
+        (torch.cos(yaws[:, None] / 2), torch.sin(yaws[:, None] / 2) * direction), dim=-1
+    )
+    tilt_q = torch.zeros_like(yaw_q)
+    tilt_q[:, 0] = torch.cos(tilts / 2)
+    tilt_q[:, 1] = torch.sin(tilts / 2)
+    rotated = multiply(multiply(tilt_q, yaw_q), target)
+    quaternion = target.view(1, 1, 1, 4).repeat(6, 3, 1, 1)
+    quaternion[:, 1, 0] = rotated
+    position = torch.zeros((6, 3, 1, 3), **device_cfg.as_torch_dict())
+    position[:, 1, 0] = 0.4  # Path translation is free.
+    poses = ToolPose(["tool"], position, quaternion)
+    goal = GoalToolPose(
+        ["tool"],
+        position[:, :1].unsqueeze(3).contiguous(),
+        quaternion[:, :1].unsqueeze(3).contiguous(),
+    )
+    cost.setup_batch_tensors(6, 3)
+    routes = torch.arange(6, device=device_cfg.device, dtype=torch.int32).unsqueeze(-1)
+    _, linear, angular, _ = cost.forward(poses, goal, routes)
+    valid = cost.get_path_feasibility(linear, angular, poses)
+    assert valid.all(dim=-1).tolist() == [True, True, True, True, False, False]
+    # Compare to the physical direction angle using a non-z planning direction.
+    local_axis = direction.new_tensor([0.0, 0.0, 1.0]).expand(6, -1)
+    cross = torch.linalg.cross(rotated[:, 1:], local_axis)
+    actual_axis = local_axis + 2 * (
+        rotated[:, :1] * cross + torch.linalg.cross(rotated[:, 1:], cross)
+    )
+    physical_angle = torch.atan2(
+        torch.linalg.cross(actual_axis, direction.expand_as(actual_axis)).norm(dim=-1),
+        (actual_axis * direction).sum(-1),
+    )
+    torch.testing.assert_close(physical_angle, tilts, atol=2e-6, rtol=1e-5)
+    fixed = ToolPoseCriteria.hold_orientation(
+        orientation_tolerance=tolerance, device_cfg=device_cfg
+    )
+    cost.update_tool_pose_criteria({"tool": fixed})
+    _, linear, angular, _ = cost.forward(poses, goal, routes)
+    assert cost.get_path_feasibility(linear, angular, poses)[1, 1].item() is False
+
+
 def test_temporal_goal_indexing_and_dense_reference(device_cfg: DeviceCfg) -> None:
     """Native and dense costs use the requested geometric target, including seed routes."""
     identity = device_cfg.to_device([1.0, 0.0, 0.0, 0.0])

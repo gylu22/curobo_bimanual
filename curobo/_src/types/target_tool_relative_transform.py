@@ -15,7 +15,8 @@ import torch
 # CuRobo
 from curobo._src.geom.quaternion import quat_multiply
 from curobo._src.geom.transform import torch_quaternion_to_matrix
-from curobo._src.types.tool_pose import ToolPose
+from curobo._src.types.pose import Pose
+from curobo._src.types.tool_pose import GoalToolPose, ToolPose
 from curobo._src.util.logging import log_and_raise
 
 
@@ -209,6 +210,9 @@ class ToolRelativeTransformTarget:
             world_quaternion,
         )
         relative_quaternion = _normalize_wxyz(relative_quaternion)
+        # A frame relative to itself is exactly identity, including after roundoff.
+        relative_position[:, reference_index] = 0.0
+        relative_quaternion[:, reference_index] = relative_quaternion.new_tensor([1, 0, 0, 0])
 
         return cls(
             reference_tool_frame=reference_tool_frame,
@@ -221,6 +225,56 @@ class ToolRelativeTransformTarget:
     def num_target_groups(self) -> int:
         """Return the number of target transform groups."""
         return self.position.shape[0]
+
+    def goal_from_reference_pose(self, reference_pose: Pose) -> GoalToolPose:
+        """Derive tool goals from a planning-frame reference pose ``[B,3/4]``.
+
+        A single relative target group broadcasts over reference poses. Otherwise
+        group and reference batches must match. All configured slots are derived;
+        extra tools outside the rigid assembly need explicit goals from the caller.
+        The reference slot must represent identity. Inputs are not modified.
+        """
+        self.__post_init__()
+        position, quaternion = reference_pose.position, reference_pose.quaternion
+        if (
+            position is None or quaternion is None
+            or position.ndim != 2 or position.shape[-1] != 3
+            or quaternion.shape != (*position.shape[:-1], 4)
+            or position.shape[0] < 1
+            or self.num_target_groups not in (1, position.shape[0])
+        ):
+            log_and_raise("Reference pose must be [B,3/4] with compatible target groups")
+        for tensor in (position, quaternion):
+            if tensor.device != self.device or tensor.dtype != self.dtype:
+                log_and_raise(
+                    "Reference pose and relative target must use the same device and dtype"
+                )
+            if not bool(torch.isfinite(tensor).all()):
+                log_and_raise("Reference pose must be finite")
+        if bool(
+            (torch.linalg.vector_norm(quaternion, dim=-1) <= torch.finfo(self.dtype).eps).any()
+        ):
+            log_and_raise("Reference pose quaternion must be nonzero")
+        index = self.tool_frames.index(self.reference_tool_frame)
+        reference_rotation = _normalize_wxyz(self.quaternion[:, index])
+        if not bool((self.position[:, index] == 0.0).all()) or not bool(
+            (reference_rotation[:, 1:] == 0.0).all()
+        ):
+            log_and_raise("The relative target reference slot must be identity")
+        world_quaternion = _normalize_wxyz(quaternion)
+        rotation = torch_quaternion_to_matrix(world_quaternion)
+        goal_position = position[:, None] + torch.matmul(
+            rotation[:, None], self.position.unsqueeze(-1)
+        ).squeeze(-1)
+        goal_quaternion = quat_multiply(
+            world_quaternion[:, None].expand(-1, self.num_tool_frames, -1),
+            _normalize_wxyz(self.quaternion).expand(position.shape[0], -1, -1),
+        )
+        return GoalToolPose(
+            tool_frames=self.tool_frames.copy(),
+            position=goal_position[:, None, :, None].contiguous(),
+            quaternion=goal_quaternion[:, None, :, None].contiguous(),
+        )
 
     @property
     def num_tool_frames(self) -> int:
