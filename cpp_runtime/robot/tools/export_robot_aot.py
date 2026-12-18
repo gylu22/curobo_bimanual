@@ -994,6 +994,34 @@ def build_ik_optimizer_config(params: Any) -> tuple[dict[str, Any], Any]:
     return profile, optimizer
 
 
+def _validate_native_task_constraints(rollout: Any) -> None:
+    """Reject Python task constraints absent from the native artifact contract."""
+    def field(value: Any, name: str, default: Any = None) -> Any:
+        return value.get(name, default) if isinstance(value, dict) else getattr(value, name, default)
+
+    def enabled(value: Any) -> bool:
+        return bool(torch.as_tensor(value, dtype=torch.float32).ne(0).any())
+
+    for role in ("cost_cfg", "constraint_cfg", "convergence_cfg", "hybrid_cost_constraint_cfg"):
+        manager = field(rollout, role)
+        relative = field(manager, "tool_relative_transform_cfg")
+        if field(relative, "symmetric", False):
+            raise ValueError("C++ export does not support symmetric relative-transform constraints")
+        if relative is not None and (
+            enabled(field(relative, "weight", 0))
+            or enabled(field(relative, "enforce_path_tolerance", False))
+        ):
+            raise ValueError("C++ export does not support relative-transform task constraints")
+        pose = field(manager, "tool_pose_cfg")
+        criteria = list((field(pose, "tool_pose_criteria", {}) or {}).values())
+        criteria.append(field(pose, "default_tool_pose_criteria"))
+        if any(enabled(field(criterion, "enforce_path_tolerance", False)) for criterion in criteria):
+            raise ValueError("C++ export does not support Python tool-pose path criteria")
+        com = field(manager, "com_support_cfg")
+        if com is not None and enabled(field(com, "weight", 0)):
+            raise ValueError("C++ export does not support center-of-mass support constraints")
+
+
 def build_ik_tensors(
     config: Any,
     params: Any,
@@ -1002,6 +1030,7 @@ def build_ik_tensors(
     optimizer: Any,
 ) -> dict[str, torch.Tensor]:
     """Build model, seed, cost, and optimizer tensors for deployment IK."""
+    _validate_native_task_constraints(optimizer_profile.get("rollout"))
     from curobo._src.solver.seed_ik.seed_ik_solver_cfg import SeedIKSolverCfg
     from curobo._src.util.config_io import load_yaml
     from curobo._src.util.sampling.sequencer_halton import HaltonSequencer
@@ -1141,6 +1170,8 @@ def build_trajopt_tensors(
     params: Any, config: Any, rollout: Any, optimizer: Any
 ) -> dict[str, torch.Tensor]:
     """Collect current state-cost and optimizer constants for native TrajOpt."""
+    for source in (rollout, config.metrics_rollout_config):
+        _validate_native_task_constraints(source)
     limits = params.joint_limits
     cspace = rollout.cost_cfg.cspace_cfg
     tool_pose = rollout.cost_cfg.tool_pose_cfg
@@ -1438,6 +1469,7 @@ def resolve_rrt_direct_steer_steps(params: Any, resources: Any, planner: Any) ->
 
 def build_rrt_tensors(params: Any, resources: Any, planner: Any) -> dict[str, torch.Tensor]:
     """Create Python-compatible buffered Halton samples and shortcut tables."""
+    _validate_native_task_constraints(getattr(getattr(resources, "config", None), "rollout_config", None))
     from curobo._src.graph_planner.rrt.rrt_path_shortcut import (
         _build_shortcut_pair_tables,
     )

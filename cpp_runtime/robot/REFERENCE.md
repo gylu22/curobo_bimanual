@@ -1039,6 +1039,35 @@ Graphs, and must not overlap a solve or plan call. `MotionPlanner` updates its
 IK, RRT, and TrajOpt sphere buffers. Standalone IK, RRT, and TrajOpt instances
 must each receive the same attachment explicitly.
 
+The Python `attach_from_scene()` interface converts live planning-frame object
+poses into this same object-to-named-link contract. The target may be a fixed
+child of either tool; its configured offset is part of that transform. Geometry
+attachment does not update payload inertials or determine dual-arm load sharing.
+Python `MotionPlanner.attached_payload()` scopes pre-fitted link-local spheres
+and payload inertials on an existing planner, restoring entering state on exit.
+This is Python lifecycle orchestration; it adds no native artifact fields or
+native context API. Native applications still manage attachment, inertial
+updates, and release explicitly through their supported runtime interfaces.
+The Python `attached_payload_from_scene()` transaction additionally fits named
+scene geometry, owns world-copy enable flags, and can commit measured release
+poses through `ScenePayload.release()`. It also adds no native artifact fields
+or native transaction API; Python exceptions roll back its managed scene state.
+Its optional link-local `collision_spheres` input reuses qualified collision
+geometry instead of fitting again, with the same Python scene/release ownership.
+Python relative-tool and upright transport task constraints are not exported by
+the ordinary native artifact.
+The IK, TrajOpt, and RRT tensor builders reject configured relative-transform
+costs, strict Python tool-pose path criteria, and active CoM support costs rather
+than silently omitting them. TrajOpt checks both optimization and final-metrics
+rollout configurations. Zero-weight inactive transport costs remain compatible
+with ordinary export. This validation does not add native transport support.
+The Python `TrajOptSolverResult.pose_task_metrics` physical error summary is also
+Python-only; it is not part of the native result or artifact contract.
+The Python carry demo also composes `com_support_cfg` for static CoM support-region
+checks. This configuration and its RRT projection objective are not part of the
+native transport artifact contract; exporting robot inertials does not enable
+these support-region checks.
+
 The simple voxel method requires a closed, watertight volume. Open scans and
 thin shells should be repaired or converted to a closed proxy before fitting.
 
@@ -1147,3 +1176,8 @@ a native cost, register its produced buffer in the runtime binding table and its
 length/stride in the export layout. Export compiles the resulting term count and the
 runtime builds its argument list from that same order; unregistered buffers are rejected
 at construction. Python-only cost implementations require a native producer before export.
+
+Python two-tool relative costs may enable `symmetric` to combine forward and
+inverse residuals. Native TrajOpt artifacts do not implement this task policy.
+`build_trajopt_tensors` rejects symmetric relative costs rather than omitting
+the constraint. `PoseTaskMetrics.relative_symmetric` is Python-only metadata.
