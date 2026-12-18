@@ -19,6 +19,7 @@ import torch
 import trimesh
 
 from curobo._src.curobolib.cuda_ops.kinematics import KinematicsFusedFunction
+from curobo._src.geom.transform import matrix_to_quaternion
 from curobo._src.geom.types import Mesh, Sphere
 from curobo._src.robot.kinematics.kinematics_cfg import KinematicsCfg
 from curobo._src.robot.kinematics.kinematics_state import KinematicsState
@@ -276,38 +277,43 @@ class Kinematics:
         return sph_traj
 
     def get_link_poses(self, joint_position: torch.Tensor, query_link_names: List[str]) -> Pose:
-        """Get Pose of links at given joint configuration using forward kinematics.
-
-        Note that only the links specified in :class:`~KinematicsCfg.tool_frames` are returned.
+        """Get poses of any loaded model links without changing configured tool frames.
 
         Args:
             joint_position: Joint configuration of the robot, shape should be [batch_size, dof].
-            query_link_names: Names of links to get pose of. This should be a subset of
-                :class:`~KinematicsCfg.tool_frames`.
+            query_link_names: Nonempty ordered names of loaded robot links.
 
         Returns:
-            Pose: Poses of links at given joint configuration.
+            Pose: Planning-frame poses with position shape ``[batch, links, 3]``.
+
+        Differentiation requires every queried link to be a configured tool frame.
+        Other model links are available for attachment and visualization queries.
         """
+        names = self.config.kinematics_config.link_name_to_idx_map
+        if not query_link_names or any(name not in names for name in query_link_names):
+            log_and_raise("query_link_names must contain loaded model links")
         if joint_position.ndim == 2:
             joint_position = joint_position.unsqueeze(1)
+        if joint_position.ndim != 3 or joint_position.shape[1] != 1:
+            log_and_raise("get_link_poses requires one configuration per batch row")
+        configured = all(name in self.tool_frames for name in query_link_names)
+        if joint_position.requires_grad and not configured:
+            log_and_raise("Configure queried links as tool_frames before differentiating link poses")
         state = self._forward(joint_position)
-        position = torch.zeros(
-            (joint_position.shape[0], len(query_link_names), 3),
-            device=self.device_cfg.device,
-            dtype=self.device_cfg.dtype,
+        if configured:
+            tool_indices = [self.tool_frames.index(name) for name in query_link_names]
+            return Pose(
+                position=state.tool_poses.position[:, 0, tool_indices].contiguous(),
+                quaternion=state.tool_poses.quaternion[:, 0, tool_indices].contiguous(),
+            )
+        indices = [names[name] for name in query_link_names]
+        transforms = self._buffers["batch_cumul_mat"][:, 0, indices].contiguous()
+        return Pose(
+            position=transforms[..., :3, 3].contiguous(),
+            quaternion=matrix_to_quaternion(
+                transforms[..., :3, :3].reshape(-1, 3, 3).contiguous()
+            ).reshape(joint_position.shape[0], len(query_link_names), 4),
         )
-        quaternion = torch.zeros(
-            (joint_position.shape[0], len(query_link_names), 4),
-            device=self.device_cfg.device,
-            dtype=self.device_cfg.dtype,
-        )
-
-        for li, l in enumerate(query_link_names):
-            i = self.tool_frames.index(l)
-            pose = state.tool_poses.get_link_pose(l)
-            position[:, li, :] = pose.position
-            quaternion[:, li, :] = pose.quaternion
-        return Pose(position=position, quaternion=quaternion)
 
     @property
     def all_articulated_joint_names(self) -> List[str]:

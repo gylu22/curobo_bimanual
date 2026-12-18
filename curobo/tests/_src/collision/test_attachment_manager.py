@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 
+from unittest.mock import Mock
+
 import pytest
 import torch
 
@@ -14,6 +16,85 @@ from curobo._src.state.state_joint import JointState
 from curobo._src.types.device_cfg import DeviceCfg
 from curobo._src.types.pose import Pose
 from curobo._src.util_file import get_robot_configs_path, join_path, load_yaml
+
+
+def test_attachment_uses_named_non_tool_link_and_keeps_storage(device_cfg: DeviceCfg) -> None:
+    """A nonidentity attachment on the second arm must not use the first TCP."""
+    data = load_yaml(join_path(get_robot_configs_path(), "dual_ur10e.yml"))
+    fixed = [0.07, -0.03, 0.02, 0.9238795, 0.0, 0.0, 0.3826834]
+    data["robot_cfg"]["kinematics"]["extra_links"] = {
+        "carried": {
+            "parent_link_name": "tool0", "link_name": "carried",
+            "joint_name": "carry_joint", "joint_type": "FIXED", "fixed_transform": fixed,
+        }
+    }
+    data["robot_cfg"]["kinematics"]["extra_collision_spheres"] = {"carried": 4}
+    data["robot_cfg"]["kinematics"]["collision_link_names"].append("carried")
+    model = Kinematics(KinematicsCfg.from_robot_yaml_file(data))
+    manager = AttachmentManager(model, device_cfg=device_cfg)
+    start = JointState.from_position(
+        model.default_joint_state.position.view(1, -1), joint_names=model.joint_names
+    )
+    parent = model.compute_kinematics(start).tool_poses.get_link_pose("tool0", make_contiguous=True)
+    attachment_pose = parent.multiply(Pose.from_list(fixed, device_cfg))
+    object_pose = attachment_pose.multiply(Pose.from_list(
+        [0.12, -0.04, 0.03, 0.7071068, 0.7071068, 0.0, 0.0], device_cfg
+    ))
+    spheres = device_cfg.to_device([[0.02, 0.01, 0.03, 0.015]])
+    pointer = manager.kinematics_params.link_spheres.data_ptr()
+    try:
+        manager.update(spheres, start, link_name="carried", world_objects_pose_offset=object_pose)
+        state = model.compute_kinematics(start)
+        slots = manager.kinematics_params.get_sphere_index_from_link_name("carried")
+        expected = object_pose.transform_points(spheres[:, :3].contiguous()).reshape(-1, 3)
+        torch.testing.assert_close(state.robot_spheres[0, 0, slots[:1], :3], expected)
+        assert manager.kinematics_params.link_spheres.data_ptr() == pointer
+        assert state.robot_spheres[0, 0, slots[1:], 3].max() < 0
+        actual_pose = model.get_link_poses(start.position, ["carried"])
+        flat_pose = Pose(
+            position=actual_pose.position.reshape(-1, 3),
+            quaternion=actual_pose.quaternion.reshape(-1, 4),
+        )
+        torch.testing.assert_close(flat_pose.get_matrix(), attachment_pose.get_matrix())
+    finally:
+        manager.detach()
+
+
+def test_scene_attachment_uses_live_pose_once(
+    manager: AttachmentManager, grasp_joint_state: JointState, device_cfg: DeviceCfg
+) -> None:
+    """Scene geometry uses the latest GPU pose, not stale metadata or a doubled pose."""
+    scene = SceneCollision.from_config(SceneCollisionCfg(
+        scene_model=SceneCfg(cuboid=[Cuboid(
+            name="payload", pose=[0.4, 0.0, 0.3, 1.0, 0.0, 0.0, 0.0], dims=[0.1] * 3
+        )]), cache={"cuboid": 2}, device_cfg=device_cfg,
+    ))
+    manager._scene_collision = scene
+    moved = Pose.from_list([0.7, 0.2, 0.6, 0.7071068, 0.0, 0.0, 0.7071068], device_cfg)
+    scene.update_obstacle_pose("payload", moved)
+    fitted = device_cfg.to_device([[0.02, 0.01, 0.0, 0.01]])
+    manager.fit_spheres = Mock(return_value=fitted)
+    try:
+        manager.attach_from_scene(grasp_joint_state, ["payload"])
+        fitted_obstacles = manager.fit_spheres.call_args.args[0]
+        torch.testing.assert_close(
+            Pose.from_list(fitted_obstacles[0].pose, device_cfg).get_matrix(),
+            torch.eye(4, **device_cfg.as_torch_dict())[None],
+        )
+        state = manager._kinematics.compute_kinematics(grasp_joint_state)
+        slots = manager.kinematics_params.get_sphere_index_from_link_name("attached_object")
+        expected = moved.transform_points(fitted[:, :3].contiguous()).reshape(-1, 3)
+        torch.testing.assert_close(state.robot_spheres[0, 0, slots[:1], :3], expected)
+        assert scene.data.cuboids.enable[0, 0].item() == 0
+        spheres_before = manager.kinematics_params.link_spheres.clone()
+        manager.fit_spheres.reset_mock()
+        with pytest.raises(ValueError, match="Detach the current scene assembly"):
+            manager.attach(grasp_joint_state, [], disable_obstacle_names=["other"])
+        manager.fit_spheres.assert_not_called()
+        torch.testing.assert_close(manager.kinematics_params.link_spheres, spheres_before)
+    finally:
+        manager.detach()
+    assert scene.data.cuboids.enable[0, 0].item() == 1
 
 
 @pytest.fixture(scope="module")
@@ -137,6 +218,17 @@ class TestUpdate:
         with pytest.raises(Exception):
             manager.update(sphere_tensor, grasp_joint_state)
 
+    @pytest.mark.parametrize("radius", [0.0, -0.1, float("nan")])
+    def test_invalid_spheres_leave_geometry_unchanged(
+        self, manager: AttachmentManager, grasp_joint_state: JointState,
+        device_cfg: DeviceCfg, radius: float,
+    ) -> None:
+        """Validation happens before any preallocated model spheres are overwritten."""
+        original = manager.kinematics_params.link_spheres.clone()
+        with pytest.raises(ValueError, match="finite and radii positive"):
+            manager.update(device_cfg.to_device([[0, 0, 0, radius]]), grasp_joint_state)
+        torch.testing.assert_close(manager.kinematics_params.link_spheres, original)
+
 
 @pytest.fixture(scope="module")
 def multi_env_robot_model():
@@ -165,6 +257,30 @@ def multi_env_manager(multi_env_robot_model, device_cfg):
 
 class TestUpdateMultiEnv:
     """Test update with multiple envs (K=2)."""
+
+    def test_single_pose_broadcasts_to_all_environments(
+        self, multi_env_manager: AttachmentManager, device_cfg: DeviceCfg
+    ) -> None:
+        """A shared planning-frame object pose is transformed for each grasp state."""
+        manager = multi_env_manager
+        q = torch.stack([
+            manager._kinematics.default_joint_position,
+            manager._kinematics.default_joint_position.clone(),
+        ])
+        q[1, 0] += 0.2
+        state = JointState.from_position(q, joint_names=manager._kinematics.joint_names)
+        offset = Pose.from_list([0.5, 0.2, 0.8, 1, 0, 0, 0], device_cfg)
+        manager.update(device_cfg.to_device([[0, 0, 0, 0.01]]), state,
+                       world_objects_pose_offset=offset)
+        try:
+            result = manager._kinematics.compute_kinematics(
+                state, idxs_env=torch.arange(2, device=device_cfg.device, dtype=torch.int32)
+            )
+            slots = manager.kinematics_params.get_sphere_index_from_link_name("attached_object")
+            torch.testing.assert_close(result.robot_spheres[:, 0, slots[0], :3],
+                                       offset.position.expand(2, -1))
+        finally:
+            manager.detach()
 
     def test_multi_env_writes_per_env(self, multi_env_manager, device_cfg):
         manager = multi_env_manager
@@ -351,10 +467,13 @@ class TestObstacleDisableEnable:
 
         manager_with_scene.detach()
 
+    @pytest.mark.parametrize("reenable", [True, False])
     def test_detach_re_enables_obstacle(
-        self, manager_with_scene, scene_collision,
-        grasp_joint_state, cube_obstacle, device_cfg,
-    ):
+        self, manager_with_scene: AttachmentManager, scene_collision: SceneCollision,
+        grasp_joint_state: JointState, cube_obstacle: Cuboid, device_cfg: DeviceCfg,
+        reenable: bool,
+    ) -> None:
+        """Default detach restores the world; an explicit empty list leaves caller ownership."""
         cuboid_idx = scene_collision.data.cuboids.get_idx("world_cube", env_idx=0)
 
         manager_with_scene.attach(
@@ -364,8 +483,9 @@ class TestObstacleDisableEnable:
         )
         assert scene_collision.data.cuboids.enable[0, cuboid_idx].item() == 0
 
-        manager_with_scene.detach()
-        assert scene_collision.data.cuboids.enable[0, cuboid_idx].item() == 1
+        manager_with_scene.detach(enable_obstacle_names=None if reenable else [])
+        assert scene_collision.data.cuboids.enable[0, cuboid_idx].item() == int(reenable)
+        assert manager_with_scene.attached_link_name is None
 
 
 class TestAttachFromScene:
