@@ -943,3 +943,31 @@ endsolid box"""
             assert mesh.pose is not None
             assert isinstance(mesh.pose, list)
             assert len(mesh.pose) == 7  # x, y, z, qw, qx, qy, qz
+
+
+def test_absolute_mesh_paths_strip_package_before_export(tmp_path: Path) -> None:
+    """Exported visual/collision paths with spaces resolve without URI fragments."""
+    import yourdfpy
+
+    asset = tmp_path / 'robot description' / 'meshes' / 'base.STL'
+    asset.parent.mkdir(parents=True)
+    asset.touch()
+    urdf = tmp_path / 'robot.urdf'
+    urdf.write_text('''<robot name="test"><link name="base">
+      <visual><geometry><mesh filename="package://robot description/meshes/base.STL"/></geometry></visual>
+      <collision><geometry><mesh filename="package://robot description/meshes/base.STL"/></geometry></collision>
+      </link></robot>''')
+    parser = UrdfRobotParser(str(urdf), load_meshes=False, mesh_root=str(tmp_path))
+    parser.add_absolute_path_to_link_meshes(str(tmp_path))
+    parser.add_absolute_path_to_link_meshes(str(tmp_path))
+    for entry in (parser._robot.link_map['base'].visuals[0],
+                  parser._robot.link_map['base'].collisions[0]):
+        assert entry.geometry.mesh.filename == str(asset)
+    exported = tmp_path / 'exported.urdf'
+    exported.write_text(parser.get_urdf_string())
+    reloaded = yourdfpy.URDF.load(str(exported), load_meshes=False)
+    link = reloaded.link_map['base']
+    for geometry in [link.visuals[0].geometry, link.collisions[0].geometry]:
+        assert geometry.mesh.filename == str(asset)
+        assert Path(geometry.mesh.filename).is_file()
+        assert 'package://' not in geometry.mesh.filename

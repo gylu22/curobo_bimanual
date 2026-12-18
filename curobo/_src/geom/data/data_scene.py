@@ -11,6 +11,7 @@ This module provides:
 from __future__ import annotations
 
 # Standard Library
+from copy import copy
 from dataclasses import dataclass, field
 from typing import List, Optional, Union
 
@@ -26,7 +27,16 @@ from curobo._src.geom.data.data_cuboid import CuboidData, CuboidDataWarp
 from curobo._src.geom.data.data_cylinder import CylinderData, CylinderDataWarp
 from curobo._src.geom.data.data_mesh import MeshData, MeshDataWarp
 from curobo._src.geom.data.data_voxel import VoxelData, VoxelDataWarp
-from curobo._src.geom.types import Capsule, Cuboid, Cylinder, Mesh, Obstacle, SceneCfg, VoxelGrid
+from curobo._src.geom.types import (
+    Capsule,
+    Cuboid,
+    Cylinder,
+    Mesh,
+    Obstacle,
+    SceneCfg,
+    Sphere,
+    VoxelGrid,
+)
 from curobo._src.types.device_cfg import DeviceCfg
 from curobo._src.types.pose import Pose
 from curobo._src.util.logging import log_and_raise
@@ -34,6 +44,21 @@ from curobo._src.util.logging import log_and_raise
 # =============================================================================
 # Python Dataclass
 # =============================================================================
+
+
+def _sphere_capsule(sphere: Sphere) -> Capsule:
+    """Represent a sphere exactly with the shared zero-length capsule backend."""
+    return Capsule(name=sphere.name, pose=sphere.pose, radius=sphere.radius)
+
+
+def _scene_with_sphere_capsules(scene: SceneCfg) -> SceneCfg:
+    """Normalize GPU storage without mutating the caller's scene representation."""
+    if not scene.sphere:
+        return scene
+    result = copy(scene)
+    result.capsule = list(scene.capsule) + [_sphere_capsule(sphere) for sphere in scene.sphere]
+    result.sphere = []
+    return result
 
 
 @dataclass
@@ -204,6 +229,8 @@ class SceneData:
         Returns:
             SceneData populated with obstacles from the scene config.
         """
+        source_scene = scene_cfg
+        scene_cfg = _scene_with_sphere_capsules(scene_cfg)
         cuboids = None
         capsules = None
         cylinders = None
@@ -264,7 +291,7 @@ class SceneData:
             voxels=voxels,
             num_envs=num_envs,
             device_cfg=device_cfg,
-            scene_model=scene_cfg,
+            scene_model=source_scene,
         )
 
     @classmethod
@@ -297,6 +324,8 @@ class SceneData:
             SceneData populated with obstacles from all scene configs.
         """
         num_envs = len(scene_cfg_list)
+        source_scenes = scene_cfg_list
+        scene_cfg_list = [_scene_with_sphere_capsules(scene) for scene in scene_cfg_list]
         cuboids = None
         capsules = None
         cylinders = None
@@ -346,7 +375,7 @@ class SceneData:
             voxels=voxels,
             num_envs=num_envs,
             device_cfg=device_cfg,
-            scene_model=scene_cfg_list,
+            scene_model=source_scenes,
         )
 
     # -------------------------------------------------------------------------
@@ -368,6 +397,8 @@ class SceneData:
         Raises:
             ValueError: If obstacle type is not supported or cache not initialized.
         """
+        if isinstance(obstacle, Sphere):
+            obstacle = _sphere_capsule(obstacle)
         if isinstance(obstacle, Cuboid):
             if self.cuboids is None:
                 log_and_raise("Cuboid cache not initialized")
@@ -423,6 +454,25 @@ class SceneData:
         if obstacle_data is None:
             log_and_raise(f"Obstacle '{name}' not found in environment {env_idx}")
         obstacle_data.update_pose(name, w_obj_pose=pose, env_idx=env_idx)
+
+    def get_obstacle_pose(self, name: str, env_idx: int = 0) -> Pose:
+        """Return a copy of the current planning-frame pose from live scene storage."""
+        obstacle_data = self._get_obstacle_data(name, env_idx)
+        if obstacle_data is None:
+            log_and_raise(f"Obstacle '{name}' not found in environment {env_idx}")
+        index = obstacle_data.get_idx(name, env_idx)
+        inverse = obstacle_data.inv_pose[env_idx, index:index + 1, :7]
+        return Pose(
+            position=inverse[:, :3].contiguous(),
+            quaternion=inverse[:, 3:7].contiguous(),
+        ).inverse()
+
+    def is_obstacle_enabled(self, name: str, env_idx: int = 0) -> bool:
+        """Read an obstacle's live collision-enable flag without changing storage."""
+        obstacle_data = self._get_obstacle_data(name, env_idx)
+        if obstacle_data is None:
+            log_and_raise(f"Obstacle '{name}' not found in environment {env_idx}")
+        return bool(obstacle_data.enable[env_idx, obstacle_data.get_idx(name, env_idx)].item())
 
     def enable_obstacle(
         self,
@@ -503,6 +553,7 @@ class SceneData:
         """
         if store_reference:
             self.scene_model = scene_cfg
+        scene_cfg = _scene_with_sphere_capsules(scene_cfg)
         self.clear(env_idx)
         if scene_cfg.cuboid:
             for cuboid in scene_cfg.cuboid:

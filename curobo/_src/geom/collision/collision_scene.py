@@ -462,6 +462,14 @@ class SceneCollision:
         """
         self.data.update_obstacle_pose(name, w_obj_pose, env_idx)
 
+    def get_obstacle_pose(self, name: str, env_idx: int = 0) -> Pose:
+        """Return the current planning-frame obstacle pose from live scene storage."""
+        return self.data.get_obstacle_pose(name, env_idx)
+
+    def is_obstacle_enabled(self, name: str, env_idx: int = 0) -> bool:
+        """Return the live collision-enable flag of a named obstacle."""
+        return self.data.is_obstacle_enabled(name, env_idx)
+
     def enable_obstacle(self, name: str, enable: bool = True, env_idx: int = 0):
         """Enable or disable an obstacle.
 

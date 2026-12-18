@@ -36,6 +36,27 @@ def test_uniform_analytic_and_exact_endpoint() -> None:
     assert states.joint_names == ["joint"]
 
 
+def test_full_interval_high_rate_multiple_coordinates() -> None:
+    """A high-rate full-range launch must pass both physical interval boundaries."""
+    coordinates = torch.arange(7, device="cuda", dtype=torch.float32)[None, :, None]
+    slope = coordinates.new_tensor([1.0, -2.0, 0.0])
+    offset = coordinates.new_tensor([0.0, 5.0, 3.0])
+    knot_dt = coordinates.new_tensor([0.173])
+    spline = SplineTrajectory(
+        (coordinates * slope + offset).contiguous(), ["a", "b", "fixed"],
+        UniformTiming(knot_dt),
+    )
+    state = spline.interpolate(1.0 / 240.0)
+    times = torch.arange(state.position.shape[1], device="cuda", dtype=torch.float32) * state.dt
+    expected = (1.0 + times[:, None] / knot_dt) * slope + offset
+    torch.testing.assert_close(state.position[0], expected, atol=2e-6, rtol=2e-6)
+    torch.testing.assert_close(state.position[0, -1], slope * 5.0 + offset)
+    torch.testing.assert_close(
+        state.velocity[0], (slope / knot_dt).expand_as(state.velocity[0]),
+    )
+    assert float(state.dt.item()) <= 1.0 / 240.0
+
+
 def test_timeopt_nonconstant_analytic() -> None:
     """For x(s)=1+s, recover analytic progress, velocity, and acceleration."""
     spline = linear_spline()

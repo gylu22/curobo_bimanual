@@ -49,6 +49,63 @@ def make_obstacle(kind: str, name: str) -> Obstacle:
 
 
 @pytest.mark.parametrize("kind", ["sphere", "cuboid", "capsule", "cylinder", "mesh", "voxel"])
+def test_live_obstacle_pose_readback_is_independent(
+    kind: str, cuda_device_cfg: DeviceCfg
+) -> None:
+    """Pose queries reflect GPU updates and do not return mutable storage views."""
+    init_warp(quiet=True)
+    obstacle = make_obstacle(kind, "payload")
+    if kind == "voxel":
+        obstacle.feature_tensor = torch.zeros(
+            (512, 1), device=cuda_device_cfg.device, dtype=torch.float16
+        )
+    scene = SceneCollision.from_config(SceneCollisionCfg(
+        scene_model=Scene(**{kind: [obstacle]}),
+        device_cfg=cuda_device_cfg,
+    ))
+    before = scene.get_obstacle_pose("payload")
+    assert scene.is_obstacle_enabled("payload")
+    scene.enable_obstacle("payload", False)
+    assert not scene.is_obstacle_enabled("payload")
+    scene.enable_obstacle("payload", True)
+    assert scene.is_obstacle_enabled("payload")
+    moved = Pose.from_list([0.2, -0.3, 0.4, 0.7071068, 0.0, 0.0, 0.7071068], cuda_device_cfg)
+    scene.update_obstacle_pose("payload", moved)
+    after = scene.get_obstacle_pose("payload")
+    torch.testing.assert_close(after.get_matrix(), moved.get_matrix())
+    torch.testing.assert_close(before.position, torch.zeros_like(before.position))
+    after.position.zero_()
+    torch.testing.assert_close(scene.get_obstacle_pose("payload").position, moved.position)
+
+
+def test_spheres_survive_batch_reload_and_append(cuda_device_cfg: DeviceCfg) -> None:
+    """Sphere geometry shares capsule capacity without changing scene metadata."""
+    scenes = [Scene(sphere=[make_obstacle("sphere", f"ball{env}")]) for env in range(2)]
+    data = SceneData.from_batch_scene_cfg(scenes, cuda_device_cfg, capsule_cache=2)
+    pointer = data.capsules.inv_pose.data_ptr()
+    for env, scene in enumerate(scenes):
+        assert data.capsules.get_names(env) == [f"ball{env}"]
+        assert len(scene.sphere) == 1 and not scene.capsule
+    replacement = Scene(sphere=[make_obstacle("sphere", "replacement")])
+    data.load_from_scene_cfg(replacement, env_idx=1)
+    data.add_obstacle(make_obstacle("sphere", "extra"), env_idx=1)
+    assert data.capsules.inv_pose.data_ptr() == pointer
+    assert data.capsules.get_names(0) == ["ball0"]
+    assert data.capsules.get_names(1) == ["replacement", "extra"]
+    query = cuda_device_cfg.to_device([[[[0.0, 0.0, 0.0, 0.05]]]])
+    collision = SceneCollision.from_config(SceneCollisionCfg(
+        scene_model=scenes[0], device_cfg=cuda_device_cfg,
+    ))
+    cost = collision.get_sphere_distance_raw(
+        query_spheres=query,
+        collision_buffer=CollisionBuffer.from_shape(query.shape, cuda_device_cfg),
+        weight=torch.ones(1, device=query.device),
+        activation_distance=torch.zeros(1, device=query.device),
+    )
+    assert bool((cost > 0).all())
+
+
+@pytest.mark.parametrize("kind", ["sphere", "cuboid", "capsule", "cylinder", "mesh", "voxel"])
 def test_public_scene_removal_updates_typed_list(kind: str) -> None:
     """Removing a public scene object must also remove it from reload inputs."""
     removed = make_obstacle(kind, "removed")

@@ -397,12 +397,12 @@ class UrdfRobotParser(RobotParser):
             for i in range(len(vis)):
                 m = vis[i].geometry.mesh
                 if m is not None:
-                    m.filename = join_path(mesh_dir, m.filename)
+                    m.filename = join_path(mesh_dir, m.filename.removeprefix("package://"))
             col = links[k].collisions
             for i in range(len(col)):
                 m = col[i].geometry.mesh
                 if m is not None:
-                    m.filename = join_path(mesh_dir, m.filename)
+                    m.filename = join_path(mesh_dir, m.filename.removeprefix("package://"))
 
     def get_urdf_string(self) -> str:
         """Get the contents of URDF as a string."""
