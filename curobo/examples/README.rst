@@ -29,6 +29,9 @@ Guides
 - ``guides/custom_optimization.py``: Minimise the Rosenbrock function with cuRobo's
   optimizers (drives ``docs/guides/custom_optimization.rst`` and
   ``docs/guides/optimization_problem.rst``).
+- ``guides/bimanual_carry.py``: Plan coordinated rigid bimanual carry motion on
+  the bundled ``dual_ur10e.yml`` with ``BimanualCarryCfg``, optional scoped
+  geometry-only or inertial payload attachment, and Viser playback.
 
 Reference
 ---------
@@ -41,3 +44,6 @@ Reference
   camera features, text queries, and textured mesh export.
 - ``reference/live_volumetric_mapping_mpc.py``: Fuse live RealSense RGB-D frames into a
   volumetric map and run a collision-aware Franka MPC demo.
+- ``reference/gento_luna_bimanual_carry.py``: Bimanual rigid carry reference demo
+  for the 22-DoF Gento Luna V3.0 humanoid with optional CoM support region and
+  detour preset (requires local Gento Luna robot assets via ``--robot-config``).

@@ -75,13 +75,14 @@ planner = MotionPlanner(carry_cfg.create_planner_cfg(
     collision_cache={"cuboid": 16, "mesh": 4},
     enable_inverse_dynamics=False,      # True 时启用参考臂单分支力矩检查
 ))
-planner.warmup(enable_graph=True, num_warmup_iterations=3)
 
 # 2. 从抓稳状态实测 FK 建立固定相对关系，并推导双手目标
 start = JointState.from_position(q_meas, joint_names=meas_names).reorder(planner.joint_names)
 start_tools = planner.kinematics.compute_kinematics(start).tool_poses
 relation = ToolRelativeTransformTarget.from_tool_pose(start_tools, "left_tcp")
 goal = relation.goal_from_reference_pose(Pose.from_list([0.5, 0.1, 0.9, 1, 0, 0, 0]))
+# 注意：预热须直接调用带 tool_relative_transform_target 的 plan_pose（而非无参 planner.warmup()），
+# 否则 CUDA Graph 会按“无相对目标”布局捕获，后续传入 relation 时触发重置报错。
 
 # 3A. 纯几何附着（不修改质量/质心/惯量）
 with planner.attached_payload_from_scene("attached_object", start, ["box"]) as payload:
