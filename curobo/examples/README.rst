@@ -32,6 +32,9 @@ Guides
 - ``guides/bimanual_carry.py``: Plan coordinated rigid bimanual carry motion on
   the bundled ``dual_ur10e.yml`` with ``BimanualCarryCfg``, optional scoped
   geometry-only or inertial payload attachment, and Viser playback.
+- ``guides/bimanual_carry_mpc.py``: Run real-time bimanual rigid-carry MPC with
+  ``BimanualCarryCfg.create_mpc_cfg()``, online safety guard (deceleration and
+  optional RRT reseed), moving obstacle avoidance, and interactive Viser gizmos.
 
 Reference
 ---------
@@ -47,3 +50,6 @@ Reference
 - ``reference/gento_luna_bimanual_carry.py``: Bimanual rigid carry reference demo
   for the 22-DoF Gento Luna V3.0 humanoid with optional CoM support region and
   detour preset (requires local Gento Luna robot assets via ``--robot-config``).
+- ``reference/gento_luna_bimanual_carry_mpc.py``: Real-time bimanual carry MPC
+  reference demo for Gento Luna V3.0 with CoM support region, online safety
+  guard, and interactive obstacle avoidance in Viser.

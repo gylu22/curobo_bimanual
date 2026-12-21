@@ -41,7 +41,7 @@ orphan: true
 
 | 环节 | 公开接口 | 导入路径 | 核心说明 |
 | --- | --- | --- | --- |
-| **任务配置** | `BimanualCarryCfg` | `curobo.motion_planner` | 组装 `ik`、`trajopt`、`metrics` 与 `rrt` rollout，调用 `.create_planner_cfg(robot=..., ...)` 生成标准 `MotionPlannerCfg` |
+| **任务配置** | `BimanualCarryCfg` | `curobo.motion_planner`<br>`curobo.model_predictive_control` | 组装 `ik`、`trajopt`/`mpc`、`metrics` 与 `rrt` rollout；调用 `.create_planner_cfg()` 生成静态 `MotionPlannerCfg`，或 `.create_mpc_cfg()` 生成实时 `ModelPredictiveControlCfg` |
 | **抓取转换** | `ToolPose.from_grasps()` | `curobo.types` | 统一支持感知系双抓取位姿或物体系抓取位姿（`planning_from_source` / `source_from_object` / `grasp_from_tcp`） |
 | **相对关系** | `ToolRelativeTransformTarget.from_tool_pose()`<br>`.goal_from_reference_pose()` | `curobo.types` | 从抓稳 FK 提取 $T_{LR}^*$；由参考手目标推导双手 `GoalToolPose` |
 | **负载作用域** | `planner.attached_payload()`<br>`planner.attached_payload_from_scene()`<br>`planner.payload_inertia()` | `MotionPlanner` 方法 | `with` 上下文管理器；场景附着返回 `ScenePayload`，调用 `payload.release(js)` 后正常退出才提交释放位姿 |
@@ -117,3 +117,49 @@ with planner.attached_payload_from_scene("attached_object", start, ["box"]) as p
 - **Dual UR10e**（12 DoF 固定双臂）：已完成 `free`/`hold`/`upright`、虚拟与场景事务及带物绕障回归；忠实拟合将 RRT→B-spline 拟合种子最大相对位置误差从 `7.00 mm` 压至 `2.47 mm`。
 - **Gento Luna V3.0**（22 DoF 轮式人形，含 CoM）：`directions`（12/12）、`rotation`（4/4）、`detour`（2/2）全部通过。
 - 其余双臂机器人可直接复用本接口，上线前须使用自身模型与场景重新验证。
+
+---
+
+## 5. 实时避障 MPC（`create_mpc_cfg` 与在线安全护栏）
+
+对于动态障碍物与在线目标跟踪，可直接复用同一个 `BimanualCarryCfg` 构造实时闭环 `ModelPredictiveControl`（同样兼容 CUDA Graph 与事务级负载附着）：
+
+```python
+from curobo.model_predictive_control import BimanualCarryCfg, ModelPredictiveControl
+from curobo.types import Pose, ToolRelativeTransformTarget
+
+carry_cfg = BimanualCarryCfg(
+    tool_frames=("left_tcp", "right_tcp"),
+    orientation_policy="hold",
+    position_tolerance=0.005,
+    orientation_tolerance=0.03,
+)
+mpc = ModelPredictiveControl(carry_cfg.create_mpc_cfg(
+    robot="your_robot.yml",
+    scene_model="your_scene.yml",
+    collision_cache={"cuboid": 8},
+    optimization_dt=0.025,
+    warm_start_optimization_num_iters=50,   # 须为 inner_iters(25) 的整数倍
+    cold_start_optimization_num_iters=100,
+    use_graph_seed=True,                    # 开启闭链 RRT 自动破局
+    use_cuda_graph=True,
+))
+
+mpc.setup(start, tool_relative_transform_target=relation)
+mpc.warmup_graph_seed()
+with mpc.attached_payload("attached_object", start, box_spheres):
+    mpc.update_goal_tool_poses(goal, run_ik=False)
+    for _ in range(steps):
+        mpc.scene_collision_checker.update_obstacle_pose("obs", obs_pose)
+        result = mpc.optimize_action_sequence(current)
+        # 在线安全护栏诊断：result.deceleration_triggered / result.graph_reseed_triggered
+        # 原始物理误差：result.pose_task_metrics
+```
+
+- **在线安全护栏**：`create_mpc_cfg()` 默认开启 `enable_safety_guard=True`，在近期下发窗口（`2 * interpolation_steps` 步）内监控碰撞/限位可行性与相对位姿误差（默认阈值 `max(2 * tol, 0.008 m)` / `max(2 * tol, 0.05 rad)`）；越界时仅对外部下发指令执行原地安全保持（`deceleration_triggered=True`），同时保留内部 L-BFGS warm-start 进度（仅在全视野相对误差严重发散 `> 300 mm` 时重置），在 `use_graph_seed=True` 且连续触发 `auto_graph_reseed_after_failures` 次（默认 `3`）时自动调用闭链 RRT 换种子（`graph_reseed_triggered=True`）。
+- **可运行示例**：`python -m curobo.examples.guides.bimanual_carry_mpc --attach-box --visualize`（Dual UR10e）与 `python -m curobo.examples.reference.gento_luna_bimanual_carry_mpc --attach-box --visualize`（Gento Luna V3.0 + CoM）。
+
+**实时避障演示（Dual UR10e + 附着箱体）**：
+
+<img src="../../assets/images/dual_ur10e_bimanual_mpc_avoidance.webp" alt="Dual UR10e bimanual rigid-carry MPC dynamic obstacle avoidance" width="440" />
+
