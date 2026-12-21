@@ -16,6 +16,7 @@ from curobo._src.cost.cost_com_support_cfg import (
 from curobo._src.cost.criteria_tool_relative_transform import ToolRelativeTransformCriteria
 from curobo._src.cost.tool_pose_criteria import ToolPoseCriteria
 from curobo._src.motion.motion_planner_cfg import MotionPlannerCfg
+from curobo._src.solver.solver_mpc_cfg import MPCSolverCfg
 from curobo._src.types.device_cfg import DeviceCfg
 from curobo._src.types.robot import RobotCfg
 from curobo._src.util.config_io import load_yaml
@@ -97,6 +98,87 @@ class BimanualCarryCfg:
         if self.support_polygon is not None:
             compute_polygon_halfspaces(self.support_polygon, self.support_margin)
 
+    def _build_relative_cfg(
+        self, scale: float, weight: list[float], device: DeviceCfg
+    ) -> dict[str, Any]:
+        """Build the tool_relative_transform_cfg dict for a rollout."""
+        follower = next(name for name in self.tool_frames if name != self.reference_tool_frame)
+        return {
+            "weight": weight,
+            "reference_tool_frame": self.reference_tool_frame,
+            "symmetric": self.symmetric,
+            "enforce_path_tolerance": True,
+            "tool_relative_transform_criteria": {
+                follower: ToolRelativeTransformCriteria.rigid(
+                    position_tolerance=self.position_tolerance * scale,
+                    orientation_tolerance=self.orientation_tolerance * scale,
+                    device_cfg=device,
+                ),
+            },
+        }
+
+    def _build_pose_criteria(self, scale: float, device: DeviceCfg) -> dict[str, ToolPoseCriteria]:
+        """Build the reference tool pose criteria for hold/upright policies."""
+        if self.orientation_policy == "free":
+            return {}
+        return {
+            self.reference_tool_frame: ToolPoseCriteria.hold_orientation(
+                position_tolerance=(
+                    self.terminal_position_tolerance
+                    if self.terminal_position_tolerance is not None
+                    else self.position_tolerance * scale
+                ),
+                orientation_tolerance=self.orientation_tolerance * scale,
+                free_rotation_axis=(
+                    self.upright_axis if self.orientation_policy == "upright" else None
+                ),
+                device_cfg=device,
+            )
+        }
+
+    def _com_region_dict(self) -> dict[str, Any] | None:
+        """Return the CoM support region dict when bounds or polygon are configured."""
+        if self.support_bounds is None and self.support_polygon is None:
+            return None
+        region: dict[str, Any] = {"margin": self.support_margin}
+        if self.support_bounds is not None:
+            region["support_bounds"] = list(self.support_bounds)
+        elif self.support_polygon is not None:
+            region["support_polygon"] = [list(point) for point in self.support_polygon]
+        return region
+
+    def _build_metrics_and_graph_rollouts(
+        self, device: DeviceCfg
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Build carry-configured metrics and RRT graph-planner rollout dicts."""
+        root = get_task_configs_path()
+        metrics = load_yaml(str(root / "metrics_base.yml"))
+        for role in ("constraint_cfg", "convergence_cfg"):
+            metrics["rollout"][role]["tool_relative_transform_cfg"] = self._build_relative_cfg(
+                1.0, [10000.0, 1000.0], device
+            )
+        metrics["rollout"]["convergence_cfg"]["tool_pose_cfg"]["tool_pose_criteria"] = (
+            self._build_pose_criteria(1.0, device)
+        )
+        graph = deepcopy(metrics)
+        if self.orientation_policy != "free":
+            graph["rollout"]["constraint_cfg"]["tool_pose_cfg"] = {
+                "weight": [10000.0, 10000.0],
+                "tool_pose_criteria": self._build_pose_criteria(1.0, device),
+            }
+        region = self._com_region_dict()
+        if region is not None:
+            metrics["rollout"]["constraint_cfg"]["com_support_cfg"] = {
+                **deepcopy(region), "weight": 5000.0, "center_weight": 0.0,
+                "convert_to_binary": True,
+            }
+            # Smooth projection needs gradients; final acceptance remains binary.
+            graph["rollout"]["constraint_cfg"]["com_support_cfg"] = {
+                **deepcopy(region), "weight": 5000000.0, "center_weight": 0.0,
+                "convert_to_binary": False,
+            }
+        return metrics, graph
+
     def create_planner_cfg(
         self, robot: str | dict[str, Any] | RobotCfg, **planner_options: Any
     ) -> MotionPlannerCfg:
@@ -127,75 +209,24 @@ class BimanualCarryCfg:
         root = get_task_configs_path()
         ik = load_yaml(str(root / "ik/lbfgs_ik.yml"))
         trajopt = load_yaml(str(root / "trajopt/lbfgs_bspline_trajopt.yml"))
-        metrics = load_yaml(str(root / "metrics_base.yml"))
-        follower = next(name for name in self.tool_frames if name != self.reference_tool_frame)
-
-        def relative(scale: float, weight: list[float]) -> dict[str, Any]:
-            return {
-                "weight": weight, "reference_tool_frame": self.reference_tool_frame,
-                "symmetric": self.symmetric, "enforce_path_tolerance": True,
-                "tool_relative_transform_criteria": {
-                    follower: ToolRelativeTransformCriteria.rigid(
-                        position_tolerance=self.position_tolerance * scale,
-                        orientation_tolerance=self.orientation_tolerance * scale,
-                        device_cfg=device,
-                    ),
-                },
-            }
-
-        def pose(scale: float) -> dict[str, ToolPoseCriteria]:
-            if self.orientation_policy == "free":
-                return {}
-            return {self.reference_tool_frame: ToolPoseCriteria.hold_orientation(
-                position_tolerance=(
-                    self.terminal_position_tolerance
-                    if self.terminal_position_tolerance is not None
-                    else self.position_tolerance * scale
-                ),
-                orientation_tolerance=self.orientation_tolerance * scale,
-                free_rotation_axis=(
-                    self.upright_axis if self.orientation_policy == "upright" else None
-                ),
-                device_cfg=device,
-            )}
+        metrics, graph = self._build_metrics_and_graph_rollouts(device)
+        region = self._com_region_dict()
 
         for task, weight in ((ik, [10000.0, 1000.0]), (trajopt, [1000000.0, 100000.0])):
             cost = task["rollout"]["cost_cfg"]
-            cost["tool_relative_transform_cfg"] = relative(
-                self.optimization_tolerance_scale, weight
+            cost["tool_relative_transform_cfg"] = self._build_relative_cfg(
+                self.optimization_tolerance_scale, weight, device
             )
-            cost["tool_pose_cfg"]["tool_pose_criteria"] = pose(self.optimization_tolerance_scale)
-        for role in ("constraint_cfg", "convergence_cfg"):
-            metrics["rollout"][role]["tool_relative_transform_cfg"] = relative(
-                1.0, [10000.0, 1000.0]
+            cost["tool_pose_cfg"]["tool_pose_criteria"] = self._build_pose_criteria(
+                self.optimization_tolerance_scale, device
             )
-        metrics["rollout"]["convergence_cfg"]["tool_pose_cfg"]["tool_pose_criteria"] = pose(1.0)
-        graph = deepcopy(metrics)
-        if self.orientation_policy != "free":
-            graph["rollout"]["constraint_cfg"]["tool_pose_cfg"] = {
-                "weight": [10000.0, 10000.0], "tool_pose_criteria": pose(1.0),
-            }
-        region: dict[str, Any] = {"margin": self.support_margin}
-        if self.support_bounds is not None:
-            region["support_bounds"] = list(self.support_bounds)
-        elif self.support_polygon is not None:
-            region["support_polygon"] = [list(point) for point in self.support_polygon]
-        if self.support_bounds is not None or self.support_polygon is not None:
+        if region is not None:
             for task, weight, center_weight in (
                 (ik, 500000.0, 200.0), (trajopt, 5000000.0, 1000.0),
             ):
                 task["rollout"]["cost_cfg"]["com_support_cfg"] = {
                     **deepcopy(region), "weight": weight, "center_weight": center_weight,
                 }
-            metrics["rollout"]["constraint_cfg"]["com_support_cfg"] = {
-                **deepcopy(region), "weight": 5000.0, "center_weight": 0.0,
-                "convert_to_binary": True,
-            }
-            # Smooth projection needs gradients; final acceptance remains binary.
-            graph["rollout"]["constraint_cfg"]["com_support_cfg"] = {
-                **deepcopy(region), "weight": 5000000.0, "center_weight": 0.0,
-                "convert_to_binary": False,
-            }
         # Favor faithful geometric fitting over aggressive corner-cutting on tight
         # closed-chain RRT paths; TrajOpt and TimeOpt handle downstream smoothing/timing.
         options = {
@@ -209,4 +240,103 @@ class BimanualCarryCfg:
         return MotionPlannerCfg.create(
             robot=robot, ik_optimizer_configs=[ik], trajopt_optimizer_configs=[trajopt],
             metrics_rollout=metrics, graph_planner_rollout=graph, **options,
+        )
+
+    def create_mpc_cfg(
+        self, robot: str | dict[str, Any] | RobotCfg, **mpc_options: Any
+    ) -> MPCSolverCfg:
+        """Create once, then construct/setup/reuse a standard ModelPredictiveControl solver.
+
+        Configures MPC optimization, metrics validation, internal IK, and optional
+        RRT graph seeding with matching rigid two-tool relative constraints, path
+        orientation policy, and optional CoM support region.
+        """
+        self.__post_init__()
+        owned = {
+            "optimizer_configs", "metrics_rollout", "graph_planner_rollout",
+            "ik_optimizer_configs", "ik_metrics_rollout",
+        }
+        if owned.intersection(mpc_options):
+            log_and_raise(
+                "BimanualCarryCfg owns task rollout options; "
+                "use ModelPredictiveControlCfg for custom tasks"
+            )
+        if (
+            mpc_options.get("max_batch_size", 1) != 1
+            or mpc_options.get("multi_env", False)
+            or mpc_options.get("max_goalset", 1) != 1
+            or mpc_options.get("num_seeds", 1) != 1
+        ):
+            log_and_raise("Bimanual carry MPC supports a single problem, goalset, and seed")
+        device = mpc_options.get("device_cfg", DeviceCfg())
+        use_graph_seed = bool(mpc_options.get("use_graph_seed", False))
+        root = get_task_configs_path()
+        mpc_opt = load_yaml(str(root / "mpc/lbfgs_mpc.yml"))
+        ik_opt = load_yaml(
+            str(root / ("ik/lbfgs_ik.yml" if use_graph_seed else "ik/lbfgs_retarget_ik.yml"))
+        )
+        metrics, graph = self._build_metrics_and_graph_rollouts(device)
+        region = self._com_region_dict()
+
+        # Balance linear collision repulsion (5k) against quadratic closed-chain carry
+        # (100k/10k) and goal pull (1k/150) while preserving lbfgs_mpc.yml's native
+        # acceleration regularization (10k) for smooth, overshoot-free dodging.
+        scene_col = mpc_opt["rollout"]["constraint_cfg"].get("scene_collision_cfg")
+        if isinstance(scene_col, dict):
+            scene_col["weight"] = 5000.0
+        mpc_opt["rollout"]["cost_cfg"]["tool_pose_cfg"]["weight"] = [1000.0, 150.0]
+        for task, weight in ((mpc_opt, [100000.0, 10000.0]), (ik_opt, [10000.0, 1000.0])):
+            cost = task["rollout"]["cost_cfg"]
+            cost["tool_relative_transform_cfg"] = self._build_relative_cfg(
+                self.optimization_tolerance_scale, weight, device
+            )
+            cost["tool_pose_cfg"]["tool_pose_criteria"] = self._build_pose_criteria(
+                self.optimization_tolerance_scale, device
+            )
+        if region is not None:
+            for task, weight, center_weight in (
+                (mpc_opt, 50000.0, 50.0), (ik_opt, 500000.0, 200.0),
+            ):
+                task["rollout"]["cost_cfg"]["com_support_cfg"] = {
+                    **deepcopy(region), "weight": weight, "center_weight": center_weight,
+                }
+
+        options = {
+            "position_tolerance": (
+                self.terminal_position_tolerance
+                if self.terminal_position_tolerance is not None
+                else max(self.position_tolerance, 0.005)
+            ),
+            "orientation_tolerance": max(self.orientation_tolerance, 0.05),
+            "optimizer_collision_activation_distance": 0.03,
+            "enable_safety_guard": True,
+            "max_relative_position_error": max(self.position_tolerance * 2.0, 0.008),
+            "max_relative_orientation_error": max(self.orientation_tolerance * 2.0, 0.05),
+            "auto_graph_reseed_after_failures": 3 if use_graph_seed else 0,
+            **mpc_options,
+        }
+        ik_metrics = deepcopy(metrics)
+        rel_pos_tol = options.get("max_relative_position_error")
+        rel_rot_tol = options.get("max_relative_orientation_error")
+        if rel_pos_tol is not None or rel_rot_tol is not None:
+            follower = next(name for name in self.tool_frames if name != self.reference_tool_frame)
+            metrics["rollout"]["constraint_cfg"]["tool_relative_transform_cfg"][
+                "tool_relative_transform_criteria"
+            ][follower] = ToolRelativeTransformCriteria.rigid(
+                position_tolerance=float(
+                    rel_pos_tol if rel_pos_tol is not None else self.position_tolerance
+                ),
+                orientation_tolerance=float(
+                    rel_rot_tol if rel_rot_tol is not None else self.orientation_tolerance
+                ),
+                device_cfg=device,
+            )
+        return MPCSolverCfg.create(
+            robot=robot,
+            optimizer_configs=[mpc_opt],
+            metrics_rollout=metrics,
+            graph_planner_rollout=graph,
+            ik_optimizer_configs=[ik_opt],
+            ik_metrics_rollout=ik_metrics,
+            **options,
         )

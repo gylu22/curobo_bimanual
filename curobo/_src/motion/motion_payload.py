@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import math
 from contextlib import ExitStack, contextmanager
-from typing import TYPE_CHECKING, Callable, Iterator
+from typing import TYPE_CHECKING, Any, Callable, Iterator
 
 import torch
 
@@ -63,13 +63,19 @@ def scoped_payload_inertia(
         reset()
 
 
-def _shared_payload_models(planner: MotionPlanner) -> list[RobotStateTransition]:
+def _shared_payload_models(planner: Any) -> list[RobotStateTransition]:
     """Check shared model storage before mutating geometry or inertial state."""
     rollouts = []
-    for solver in (planner.ik_solver, planner.trajopt_solver):
-        rollouts.extend(solver.core.get_all_rollout_instances())
-        rollouts.extend(solver.core.additional_metrics_rollouts.values())
-    if planner.graph_planner is not None:
+    if hasattr(planner, "ik_solver") and planner.ik_solver is not None:
+        rollouts.extend(planner.ik_solver.core.get_all_rollout_instances())
+        rollouts.extend(planner.ik_solver.core.additional_metrics_rollouts.values())
+    if hasattr(planner, "trajopt_solver") and planner.trajopt_solver is not None:
+        rollouts.extend(planner.trajopt_solver.core.get_all_rollout_instances())
+        rollouts.extend(planner.trajopt_solver.core.additional_metrics_rollouts.values())
+    elif hasattr(planner, "core") and planner.core is not None:
+        rollouts.extend(planner.core.get_all_rollout_instances())
+        rollouts.extend(planner.core.additional_metrics_rollouts.values())
+    if getattr(planner, "graph_planner", None) is not None:
         rollouts.extend(planner.graph_planner.get_all_rollout_instances())
     models = {id(model): model for rollout in rollouts for model in (
         rollout.transition_model, rollout.metrics_transition_model,

@@ -10,6 +10,7 @@ from typing import Optional
 from curobo._src.solver.solver_base_result import BaseSolverResult
 from curobo._src.state.state_joint import JointState
 from curobo._src.state.state_robot import RobotState
+from curobo._src.types.metrics_pose_task import PoseTaskMetrics
 
 
 @dataclass
@@ -22,6 +23,12 @@ class MPCSolverResult(BaseSolverResult):
     robot_state_sequence: Optional[RobotState] = None
     action_buffer: Optional[torch.Tensor] = None
     action_dt: Optional[float] = None
+    #: Raw physical relative/path errors when carry task constraints are active.
+    pose_task_metrics: Optional[PoseTaskMetrics] = None
+    #: True when the online safety guard substituted a safe deceleration/hold trajectory.
+    deceleration_triggered: bool = False
+    #: True when consecutive safety-guard triggers invoked an automatic RRT reseed.
+    graph_reseed_triggered: bool = False
     def clone(self) -> MPCSolverResult:
         base_clone = super().clone()
         return MPCSolverResult(
@@ -64,5 +71,10 @@ class MPCSolverResult(BaseSolverResult):
                 self.action_buffer.clone() if self.action_buffer is not None else None
             ),
             action_dt=self.action_dt,
+            pose_task_metrics=(
+                self.pose_task_metrics.clone() if self.pose_task_metrics is not None else None
+            ),
+            deceleration_triggered=self.deceleration_triggered,
+            graph_reseed_triggered=self.graph_reseed_triggered,
         )
 

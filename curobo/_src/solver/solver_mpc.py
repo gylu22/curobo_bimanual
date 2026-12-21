@@ -5,24 +5,33 @@
 from __future__ import annotations
 
 # Standard Library
+from contextlib import contextmanager
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Tuple, Union
 
 # Third Party
 import torch
 
+from curobo._src.collision.attachment_manager import AttachmentManager
 from curobo._src.cost.criteria_tool_relative_transform import ToolRelativeTransformCriteria
 from curobo._src.cost.criteria_tool_velocity_limit import ToolVelocityLimitCriteria
 
 # CuRobo
 from curobo._src.cost.tool_pose_criteria import ToolPoseCriteria
 from curobo._src.geom.collision.collision_scene import SceneCollision
+from curobo._src.geom.types import SceneCfg
 from curobo._src.graph_planner.rrt import (
     BiRRTPlanner,
     RRTPlannerResources,
 )
+from curobo._src.motion.motion_payload import (
+    ScenePayload,
+    scoped_attached_payload,
+    scoped_scene_payload,
+)
 from curobo._src.rollout.goal_registry import GoalRegistry
 from curobo._src.rollout.metrics import RolloutMetrics
+from curobo._src.solver.metrics_pose_task import summarize_rollout_pose_task
 from curobo._src.solver.solve_mode import SolveMode
 from curobo._src.solver.solve_state import SolveState
 from curobo._src.solver.solver_core import SolverCore
@@ -89,11 +98,25 @@ class MPCSolver:
             device_cfg=config.device_cfg,
             self_collision_check=config.self_collision_check,
             store_debug=config.store_debug,
-            optimizer_configs=["ik/lbfgs_ik.yml" if use_graph_ik else "ik/lbfgs_retarget_ik.yml"],
-            metrics_rollout="metrics_base.yml",
+            optimizer_configs=(
+                config.ik_optimizer_configs
+                if config.ik_optimizer_configs is not None
+                else ["ik/lbfgs_ik.yml" if use_graph_ik else "ik/lbfgs_retarget_ik.yml"]
+            ),
+            metrics_rollout=(
+                config.ik_metrics_rollout
+                if config.ik_metrics_rollout is not None
+                else "metrics_base.yml"
+            ),
             transition_model="ik/transition_ik.yml",
         )
         self.ik_solver = IKSolver(ik_solver_cfg, self.core.scene_collision_checker)
+        self._graph_relative_transform_constraint_active = False
+        self._graph_tool_pose_constraint_active = False
+        self._consecutive_guard_failures = 0
+        self._last_deceleration_triggered = False
+        self._last_graph_reseed_triggered = False
+        self._last_guard_failed_mask: Optional[torch.Tensor] = None
         self.graph_planner = None
         self.graph_seed_fitter = None
         self.last_graph_seed_time = 0.0
@@ -122,6 +145,15 @@ class MPCSolver:
                 use_cuda_graph=config.use_cuda_graph,
                 trajectory_dt=config.optimization_dt,
             )
+        self._configured_tool_pose_criteria: Dict[str, ToolPoseCriteria] = {}
+        conv_mgr = self.metrics_rollout.metrics_convergence_manager
+        pose_cost = conv_mgr.get_cost("tool_pose") if conv_mgr is not None else None
+        if pose_cost is not None and pose_cost.config.tool_pose_criteria:
+            self._configured_tool_pose_criteria = {
+                frame: crit
+                for frame, crit in pose_cost.config.tool_pose_criteria.items()
+                if crit.enforce_path_tolerance
+            }
         self.enable_tool_pose_tracking()
         self.disable_joint_position_tracking()
 
@@ -194,6 +226,68 @@ class MPCSolver:
         return self.core.scene_collision_checker
 
     @property
+    def attachment_manager(self) -> AttachmentManager:
+        """Manager for attaching and detaching grasped geometry on robot links."""
+        return self.core.attachment_manager
+
+    def reset_seed(self) -> None:
+        """Clear graph-planner nodes after scene or model changes."""
+        if self.graph_planner is not None:
+            self.graph_planner.reset_seed()
+
+    def update_world(self, scene_cfg: SceneCfg) -> None:
+        """Replace the active collision scene within preallocated capacities."""
+        if self.core.scene_collision_checker is None:
+            log_and_raise("Scene collision checker is not configured on this MPC solver")
+        self.core.scene_collision_checker.load_collision_model(scene_cfg)
+        self.reset_seed()
+
+    @contextmanager
+    def attached_payload(
+        self,
+        link_name: str,
+        joint_state: JointState,
+        spheres: torch.Tensor,
+        mass: Optional[float] = None,
+        com: Optional[torch.Tensor] = None,
+        inertia: Optional[torch.Tensor] = None,
+    ) -> Iterator[None]:
+        """Temporarily attach pre-fitted link-local geometry and optional payload inertia."""
+        with scoped_attached_payload(self, link_name, joint_state, spheres, mass, com, inertia):
+            yield
+
+    @contextmanager
+    def attached_payload_from_scene(
+        self,
+        link_name: str,
+        joint_state: JointState,
+        obstacle_names: List[str],
+        mass: Optional[float] = None,
+        com: Optional[torch.Tensor] = None,
+        inertia: Optional[torch.Tensor] = None,
+        *,
+        num_spheres: Optional[int] = None,
+        sphere_fit_type: str = "voxel",
+        surface_radius: float = 0.002,
+        collision_spheres: Optional[torch.Tensor] = None,
+    ) -> Iterator[ScenePayload]:
+        """Temporarily attach a scene assembly and optional inertia with automatic rollback."""
+        with scoped_scene_payload(
+            self,
+            link_name,
+            joint_state,
+            obstacle_names,
+            mass,
+            com,
+            inertia,
+            num_spheres,
+            sphere_fit_type,
+            surface_radius,
+            collision_spheres,
+        ) as payload:
+            yield payload
+
+    @property
     def goal_registry_manager(self):
         return self.core.goal_registry_manager
 
@@ -224,9 +318,17 @@ class MPCSolver:
         )
 
     def update_link_inertial(self, link_name, mass=None, com=None, inertia=None):
+        """Update one link's inertial properties across MPC, IK, and optional RRT."""
+        self.ik_solver.update_link_inertial(link_name, mass, com, inertia)
+        if self.graph_planner is not None:
+            self.graph_planner.update_link_inertial(link_name, mass, com, inertia)
         return self.core.update_link_inertial(link_name, mass, com, inertia)
 
     def update_links_inertial(self, link_properties):
+        """Update multiple links' inertial properties across MPC, IK, and optional RRT."""
+        self.ik_solver.update_links_inertial(link_properties)
+        if self.graph_planner is not None:
+            self.graph_planner.update_links_inertial(link_properties)
         return self.core.update_links_inertial(link_properties)
 
     def debug_dump(self, file_path):
@@ -239,10 +341,25 @@ class MPCSolver:
         return self.core.prepare_trajectory_seeds(batch_size, num_seeds, current_state, seed_config, seed_traj)
 
     def enable_tool_pose_tracking(self, tool_frames=None):
-        """Enable tool-pose cost terms for the specified (or all) tool frames."""
-        self.core.enable_tool_pose_tracking(
-            tool_frames, self.config.non_terminal_tool_pose_weight_factor
-        )
+        """Enable tool-pose cost terms while preserving configured path-orientation criteria."""
+        if not self._configured_tool_pose_criteria:
+            self.core.enable_tool_pose_tracking(
+                tool_frames, self.config.non_terminal_tool_pose_weight_factor
+            )
+            return
+        target_frames = self.tool_frames if tool_frames is None else tool_frames
+        criteria = {
+            frame: (
+                self._configured_tool_pose_criteria[frame]
+                if frame in self._configured_tool_pose_criteria
+                else ToolPoseCriteria.track_pose(
+                    non_terminal_scale=self.config.non_terminal_tool_pose_weight_factor,
+                    device_cfg=self.device_cfg,
+                )
+            )
+            for frame in target_frames
+        }
+        self.core.update_tool_pose_criteria(criteria)
 
     def disable_tool_pose_tracking(self, tool_frames=None):
         self.core.disable_tool_pose_tracking(tool_frames)
@@ -620,6 +737,73 @@ class MPCSolver:
         )
         self.update_seed_trajectory(seed_trajectory)
 
+    def _sync_graph_constraints(
+        self,
+        target: Optional[ToolRelativeTransformTarget],
+        goal_tool_poses: Optional[GoalToolPose],
+    ) -> None:
+        """Propagate strict relative-transform and pose path criteria to MPC's RRT."""
+        graph = self.graph_planner
+        if graph is None:
+            return
+        costs = (
+            self.metrics_rollout.get_cost_component_by_name("tool_relative_transform")
+            if target is not None
+            else []
+        )
+        strict_costs = [
+            cost
+            for cost in costs
+            if cost.config.enforce_path_tolerance
+            and any(
+                criteria.enabled
+                for criteria in cost.config.tool_relative_transform_criteria.values()
+            )
+        ]
+        if strict_costs:
+            rel_cfg = strict_costs[0].config
+            if rel_cfg.symmetric:
+                graph.update_tool_relative_transform_constraint(
+                    target, rel_cfg.tool_relative_transform_criteria, symmetric=True
+                )
+            else:
+                graph.update_tool_relative_transform_constraint(
+                    target, rel_cfg.tool_relative_transform_criteria
+                )
+            self._graph_relative_transform_constraint_active = True
+        elif self._graph_relative_transform_constraint_active:
+            graph.disable_tool_relative_transform_constraint()
+            self._graph_relative_transform_constraint_active = False
+
+        manager = (
+            self.metrics_rollout.metrics_convergence_manager
+            if goal_tool_poses is not None
+            else None
+        )
+        pose_cost = manager.get_cost("tool_pose") if manager is not None else None
+        criteria = (
+            pose_cost.config.tool_pose_criteria
+            if pose_cost is not None and pose_cost.enabled
+            else {}
+        )
+        enforced = {frame: bool(value.enforce_path_tolerance) for frame, value in criteria.items()}
+        if any(enforced.values()):
+            graph.update_tool_pose_constraint(
+                goal_tool_poses.reorder_links(list(criteria)),
+                {
+                    frame: (
+                        value
+                        if enforced[frame]
+                        else ToolPoseCriteria.disabled(device_cfg=value.device_cfg)
+                    )
+                    for frame, value in criteria.items()
+                },
+            )
+            self._graph_tool_pose_constraint_active = True
+        elif self._graph_tool_pose_constraint_active:
+            graph.disable_tool_pose_constraint()
+            self._graph_tool_pose_constraint_active = False
+
     def warmup_graph_seed(self, num_warmup_iterations: int = 2) -> None:
         """Warm IK, RRT, and B-spline fitting used for goal-change reseeding."""
         if self.graph_planner is None or self.graph_seed_fitter is None:
@@ -631,13 +815,16 @@ class MPCSolver:
 
         current_state = self.core._goal_buffer.current_js.clone()
         warmup_goal = self.compute_kinematics(current_state).tool_poses.as_goal(self.tool_frames)
+        rel_target = self.core._goal_buffer.tool_relative_transform_target
         ik_current_state = current_state.clone()
         ik_current_state.dt = None
         self.ik_solver.solve_pose(
             goal_tool_poses=warmup_goal,
             current_state=ik_current_state,
             return_seeds=1,
+            tool_relative_transform_target=rel_target,
         )
+        self._sync_graph_constraints(rel_target, warmup_goal)
         lane_count = self.config.max_batch_size
         self.graph_planner.warmup(
             num_warmup_iterations=num_warmup_iterations,
@@ -697,12 +884,14 @@ class MPCSolver:
         # value as a one-step velocity bound, while this solve is selecting a
         # global RRT goal. Remove it from the IK-only clone so distant goals
         # remain reachable without changing the actual graph start state.
+        rel_target = self.core._goal_buffer.tool_relative_transform_target
         ik_current_state = current_state.clone()
         ik_current_state.dt = None
         ik_result = self.ik_solver.solve_pose(
             goal_tool_poses=goal_tool_poses,
             current_state=ik_current_state,
             return_seeds=1,
+            tool_relative_transform_target=rel_target,
         )
         self.last_graph_seed_ik_time = float(ik_result.total_time)
         ik_success = ik_result.success.reshape(batch_size, -1)[:, 0]
@@ -711,6 +900,8 @@ class MPCSolver:
             torch.cuda.synchronize(self.device_cfg.device)
             self.last_graph_seed_time = time.perf_counter() - wall_start
             return False
+
+        self._sync_graph_constraints(rel_target, goal_tool_poses)
 
         goal_position = ik_result.solution.reshape(batch_size, self.action_dim)
         graph_starts = current_state.position.contiguous()
@@ -807,6 +998,7 @@ class MPCSolver:
             self.warm_start_solve(current_state)
 
         next_command = self.trajectory_execution_manager.get_next_command()
+        next_command = self._apply_guard_hold_to_command(next_command, current_state)
         metrics = self.trajectory_execution_manager.get_current_metrics()
         result = self._get_result(metrics)
 
@@ -853,6 +1045,7 @@ class MPCSolver:
             self.warm_start_solve(current_state)
         metrics = self.trajectory_execution_manager.get_current_metrics()
         command_sequence = self.trajectory_execution_manager.get_command_sequence()
+        command_sequence = self._apply_guard_hold_to_command(command_sequence, current_state)
 
         result = self._get_result(metrics)
         result.action_sequence = command_sequence
@@ -912,27 +1105,182 @@ class MPCSolver:
 
         metrics_result = self.metrics_rollout.compute_metrics_from_action(opt_result)
 
-        feasible_mask = metrics_result.costs_and_constraints.get_feasible(
-            include_all_hybrid=False, sum_horizon=False
-        )
-        feasible_mask = torch.all(
-            feasible_mask[:, : int(self.config.interpolation_steps * 2)], dim=-1
-        )
-
-        if torch.count_nonzero(feasible_mask) < self.problem_batch_size and False:
-            new_seed_trajectory = self.prepare_safe_deceleration_trajectory(
-                current_state=current_state.clone(), failed_mask=~feasible_mask
+        has_custom_rel_guard = (
+            self.config.enable_safety_guard
+            and (
+                self.config.max_relative_position_error is not None
+                or self.config.max_relative_orientation_error is not None
             )
-            best_actions[~feasible_mask] = new_seed_trajectory[~feasible_mask]
-            metrics_result = self.metrics_rollout.compute_metrics_from_action(best_actions)
+        )
+        phys_sum: Optional[torch.Tensor] = None
+        if has_custom_rel_guard:
+            # Exclude tool_relative_transform from physical feasibility when explicit
+            # online relative-error thresholds are configured, so max_relative_*_error
+            # actually governs the carry guard instead of offline planning tolerances.
+            constraints = metrics_result.costs_and_constraints.constraints
+            phys_vals = [
+                v for n, v in zip(constraints.names, constraints.values)
+                if n != "tool_relative_transform"
+            ]
+            if phys_vals:
+                phys_sum = sum(v.sum(dim=-1) for v in phys_vals)
+                raw_feasible = phys_sum <= 0.0
+            else:
+                raw_feasible = torch.ones(
+                    (self.problem_batch_size, self.horizon),
+                    device=current_state.position.device,
+                    dtype=torch.bool,
+                )
+        else:
+            raw_feasible = metrics_result.costs_and_constraints.get_feasible(
+                include_all_hybrid=False, sum_horizon=False
+            )
+            phys_sum = metrics_result.costs_and_constraints.get_sum_constraint(
+                sum_horizon=False, include_all_hybrid=False
+            )
+        guard_steps = min(self.horizon, int(self.config.interpolation_steps * 2))
+        guard_start = 1 if guard_steps > 1 else 0
+        window_feasible = torch.all(raw_feasible[:, guard_start:guard_steps], dim=-1)
+        # If an external obstacle already overlaps current_state (t = 0), allow MPC
+        # to execute its escape trajectory whenever the horizon reaches a feasible state
+        # or makes substantial progress reducing the physical violation.
+        t0_feasible = raw_feasible[:, 0]
+        horizon_escapes = raw_feasible[:, -1]
+        if phys_sum is not None:
+            horizon_escapes = horizon_escapes | (phys_sum[:, -1] < phys_sum[:, 0] * 0.7)
+        feasible_mask = torch.where(t0_feasible, window_feasible, window_feasible | horizon_escapes)
+
+        self._last_deceleration_triggered = False
+        self._last_graph_reseed_triggered = False
+        self._last_guard_failed_mask = None
+
+        if self.config.enable_safety_guard:
+            guard_ok = feasible_mask
+            diverged_mask: Optional[torch.Tensor] = None
+            if (
+                self.config.max_relative_position_error is not None
+                or self.config.max_relative_orientation_error is not None
+            ):
+                window_steps = torch.full(
+                    (self.problem_batch_size, self.solve_state.num_seeds),
+                    guard_steps,
+                    device=feasible_mask.device,
+                    dtype=torch.int32,
+                )
+                window_metrics = summarize_rollout_pose_task(
+                    self.metrics_rollout,
+                    metrics_result,
+                    window_steps,
+                    self.problem_batch_size,
+                    self.solve_state.num_seeds,
+                )
+                if window_metrics is not None:
+                    escaping = (~t0_feasible) & horizon_escapes
+                    if self.config.max_relative_position_error is not None:
+                        rel_pos = window_metrics.max_relative_position_error.amax(dim=-1).reshape(-1)
+                        escape_pos_tol = max(self.config.max_relative_position_error * 3.0, 0.025)
+                        pos_limit = torch.where(
+                            escaping,
+                            torch.full_like(rel_pos, escape_pos_tol),
+                            torch.full_like(rel_pos, self.config.max_relative_position_error),
+                        )
+                        pos_ok = rel_pos <= pos_limit
+                        guard_ok = guard_ok & pos_ok
+                        div_thresh = max(self.config.max_relative_position_error * 10.0, 0.30)
+                        full_steps = torch.full(
+                            (self.problem_batch_size, self.solve_state.num_seeds),
+                            self.horizon,
+                            device=feasible_mask.device,
+                            dtype=torch.int32,
+                        )
+                        full_metrics = summarize_rollout_pose_task(
+                            self.metrics_rollout,
+                            metrics_result,
+                            full_steps,
+                            self.problem_batch_size,
+                            self.solve_state.num_seeds,
+                        )
+                        full_rel_pos = (
+                            full_metrics.max_relative_position_error.amax(dim=-1).reshape(-1)
+                            if full_metrics is not None
+                            else rel_pos
+                        )
+                        diverged_mask = full_rel_pos > div_thresh
+                    if self.config.max_relative_orientation_error is not None:
+                        rel_rot = window_metrics.max_relative_rotation_error.amax(dim=-1).reshape(-1)
+                        escape_rot_tol = max(self.config.max_relative_orientation_error * 3.0, 0.15)
+                        rot_limit = torch.where(
+                            escaping,
+                            torch.full_like(rel_rot, escape_rot_tol),
+                            torch.full_like(rel_rot, self.config.max_relative_orientation_error),
+                        )
+                        rot_ok = rel_rot <= rot_limit
+                        guard_ok = guard_ok & rot_ok
+
+            if not bool(torch.all(guard_ok)):
+                self._consecutive_guard_failures += 1
+                self._last_deceleration_triggered = True
+                # Keep opt_result intact in trajectory_execution_manager so L-BFGS
+                # preserves warm-start progress across steps; only reset warm-start
+                # if the optimizer severely diverged (> 50 mm relative blowup).
+                self._last_guard_failed_mask = ~guard_ok
+                if diverged_mask is not None and bool(torch.any(diverged_mask)):
+                    hold_seed = self.prepare_trajectory_seeds(
+                        num_seeds=self.solve_state.num_seeds,
+                        batch_size=self.solve_state.batch_size,
+                        current_state=current_state.clone(),
+                    )
+                    best_actions[diverged_mask] = hold_seed[diverged_mask]
+                    self.optimizer.reinitialize(best_actions)
+            else:
+                self._consecutive_guard_failures = 0
 
         self.trajectory_execution_manager.update_robot_state_trajectory(metrics_result.state)
         self.trajectory_execution_manager.update_state_action_metrics_buffers(
             metrics_result.state.joint_state, best_actions, metrics_result
         )
 
+        if (
+            self.config.enable_safety_guard
+            and self._last_deceleration_triggered
+            and self._mpc_setup_complete
+            and self.graph_planner is not None
+            and self.config.auto_graph_reseed_after_failures > 0
+            and self._consecutive_guard_failures >= self.config.auto_graph_reseed_after_failures
+            and self._goal_tool_poses is not None
+        ):
+            self._consecutive_guard_failures = 0
+            self._last_graph_reseed_triggered = True
+            self.update_goal_tool_poses_with_graph_seed(
+                self._goal_tool_poses, current_state=current_state, use_joint_goal=False
+            )
+
         self._debug_counter += 1
         return metrics_result
+
+    def _apply_guard_hold_to_command(
+        self,
+        command: JointState,
+        current_state: JointState,
+    ) -> JointState:
+        """Hold failed batch lanes at ``current_state`` without mutating the warm-start buffer."""
+        failed = self._last_guard_failed_mask
+        if failed is None or not bool(torch.any(failed)):
+            return command
+        guarded = command.clone()
+        if guarded.position.ndim == 3:
+            guarded.position[failed] = (
+                current_state.position[failed].unsqueeze(1).expand(-1, guarded.position.shape[1], -1)
+            )
+        else:
+            guarded.position[failed] = current_state.position[failed]
+        if guarded.velocity is not None:
+            guarded.velocity[failed] = 0.0
+        if guarded.acceleration is not None:
+            guarded.acceleration[failed] = 0.0
+        if guarded.jerk is not None:
+            guarded.jerk[failed] = 0.0
+        return guarded
 
     def _update_trajectory_execution_manager(self, actions: torch.Tensor):
         metrics_result = self.metrics_rollout.compute_metrics_from_action(actions)
@@ -982,8 +1330,16 @@ class MPCSolver:
         if deceleration_time is not None:
             deceleration_time = min(deceleration_time, self.config.max_deceleration_time)
 
+        has_relative_target = (
+            self.core._goal_buffer is not None
+            and self.core._goal_buffer.tool_relative_transform_target is not None
+        )
+        # Independent per-joint deceleration breaks closed-chain relative constraints
+        # when arms stop at different times; setting all B-spline knots to current_pos
+        # brakes all joints synchronously via the B-spline boundary conditions.
         use_deceleration = (
-            self.config.use_deceleration_on_failure
+            not has_relative_target
+            and self.config.use_deceleration_on_failure
             and current_state.velocity is not None
             and torch.any(torch.abs(current_state.velocity) > 1e-6)
         )
@@ -996,6 +1352,8 @@ class MPCSolver:
                 deceleration_time=deceleration_time,
                 deceleration_profile=deceleration_profile,
             )
+            jlim = self.kinematics.get_joint_limits().position
+            safe_trajectory = torch.clamp(safe_trajectory, min=jlim[0], max=jlim[1])
         else:
             safe_trajectory = self.prepare_trajectory_seeds(
                 num_seeds=self.solve_state.num_seeds,
@@ -1054,6 +1412,20 @@ class MPCSolver:
             converged = torch.ones_like(feasible)
         goalset_index = torch.cat(goalset_index_list, dim=-1) if goalset_index_list else None
 
+        valid_steps = torch.full(
+            (self.problem_batch_size, self.solve_state.num_seeds),
+            self.horizon,
+            device=feasible.device,
+            dtype=torch.int32,
+        )
+        pose_task_metrics = summarize_rollout_pose_task(
+            self.metrics_rollout,
+            metrics_result,
+            valid_steps,
+            self.problem_batch_size,
+            self.solve_state.num_seeds,
+        )
+
         result = MPCSolverResult(
             success=feasible,
             position_error=(
@@ -1064,6 +1436,9 @@ class MPCSolver:
             ),
             goalset_index=goalset_index,
             solve_time=0.0,
+            pose_task_metrics=pose_task_metrics,
+            deceleration_triggered=self._last_deceleration_triggered,
+            graph_reseed_triggered=self._last_graph_reseed_triggered,
             debug_info={
                 "solver": self.optimizer.get_recorded_trace(),
                 "seed_idx": None,
@@ -1099,6 +1474,10 @@ class MPCSolver:
         self.trajectory_execution_manager.update_action_buffer(seed_trajectory.clone())
         self.optimizer.reinitialize(seed_trajectory)
         self._mpc_warm_start_available = False
+        self._consecutive_guard_failures = 0
+        self._last_deceleration_triggered = False
+        self._last_graph_reseed_triggered = False
+        self._last_guard_failed_mask = None
 
     def reset_robot_id(self, current_state: JointState, robot_ids: torch.Tensor) -> None:
         if current_state.ndim != 2:

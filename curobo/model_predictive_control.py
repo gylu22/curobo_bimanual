@@ -37,6 +37,7 @@ Example:
 
 """
 
+from curobo._src.motion.motion_bimanual_carry_cfg import BimanualCarryCfg
 from curobo._src.solver.solver_mpc import MPCSolver as ModelPredictiveControl
 from curobo._src.solver.solver_mpc_cfg import MPCSolverCfg as ModelPredictiveControlCfg
 from curobo._src.solver.solver_mpc_result import (
@@ -44,6 +45,7 @@ from curobo._src.solver.solver_mpc_result import (
 )
 
 __all__ = [
+    "BimanualCarryCfg",
     "ModelPredictiveControl",
     "ModelPredictiveControlCfg",
     "ModelPredictiveControlResult",

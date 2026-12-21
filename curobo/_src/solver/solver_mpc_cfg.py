@@ -11,6 +11,7 @@ from __future__ import annotations
 
 # Standard Library
 from dataclasses import dataclass
+import math
 from typing import Any, Dict, List, Optional, Type, Union
 
 # CuRobo
@@ -91,6 +92,18 @@ class MPCSolverCfg:
     max_deceleration_time: float = 2.0
     #: Complete RRT graph-planner configuration used to seed MPC on goal changes.
     rrt_graph_planner_config: Optional[RRTGraphPlannerCfg] = None
+    #: Optional optimizer configs for the internal IK solver (defaults to standard IK YAML).
+    ik_optimizer_configs: Optional[List[Union[str, Dict[str, Any]]]] = None
+    #: Optional metrics rollout config for the internal IK solver.
+    ik_metrics_rollout: Optional[Union[str, Dict[str, Any]]] = None
+    #: When True, replace infeasible or out-of-tolerance steps with a safe deceleration trajectory.
+    enable_safety_guard: bool = False
+    #: Optional immediate-window relative position error limit (meters) for the safety guard.
+    max_relative_position_error: Optional[float] = None
+    #: Optional immediate-window relative orientation error limit (radians) for the safety guard.
+    max_relative_orientation_error: Optional[float] = None
+    #: Trigger an automatic RRT graph reseed after this many consecutive guard failures (0 disables).
+    auto_graph_reseed_after_failures: int = 0
 
     # Convenience accessors into core_cfg
     @property
@@ -175,6 +188,12 @@ class MPCSolverCfg:
         rrt_planner_config: Optional[
             Union[BiRRTConfig, Dict[str, Any]]
         ] = None,
+        ik_optimizer_configs: Optional[List[Union[str, Dict[str, Any]]]] = None,
+        ik_metrics_rollout: Optional[Union[str, Dict[str, Any]]] = None,
+        enable_safety_guard: bool = False,
+        max_relative_position_error: Optional[float] = None,
+        max_relative_orientation_error: Optional[float] = None,
+        auto_graph_reseed_after_failures: int = 0,
         **kwargs,
     ) -> MPCSolverCfg:
         """Create MPCSolverCfg from flexible inputs.
@@ -245,6 +264,26 @@ class MPCSolverCfg:
             log_and_raise("use_graph_seed must be a boolean")
         if use_graph_seed and kwargs.get("num_seeds", 1) != 1:
             log_and_raise("MPC graph seeding supports exactly one trajectory seed")
+        if max_relative_position_error is not None and (
+            not isinstance(max_relative_position_error, (int, float))
+            or isinstance(max_relative_position_error, bool)
+            or not math.isfinite(max_relative_position_error)
+            or max_relative_position_error <= 0.0
+        ):
+            log_and_raise("max_relative_position_error must be a finite positive number")
+        if max_relative_orientation_error is not None and (
+            not isinstance(max_relative_orientation_error, (int, float))
+            or isinstance(max_relative_orientation_error, bool)
+            or not math.isfinite(max_relative_orientation_error)
+            or max_relative_orientation_error <= 0.0
+        ):
+            log_and_raise("max_relative_orientation_error must be a finite positive number")
+        if (
+            isinstance(auto_graph_reseed_after_failures, bool)
+            or not isinstance(auto_graph_reseed_after_failures, int)
+            or auto_graph_reseed_after_failures < 0
+        ):
+            log_and_raise("auto_graph_reseed_after_failures must be a nonnegative integer")
         # 1. Resolve YAML paths
         robot_config, optimizer_dicts, metrics_rollout_dict, transition_model_dict, scene_model_dict = (
             resolve_yaml_configs(
@@ -323,5 +362,11 @@ class MPCSolverCfg:
             warm_start_optimization_num_iters=warm_start_optimization_num_iters,
             cold_start_optimization_num_iters=cold_start_optimization_num_iters,
             rrt_graph_planner_config=resolved_rrt_graph_planner_config,
+            ik_optimizer_configs=ik_optimizer_configs,
+            ik_metrics_rollout=ik_metrics_rollout,
+            enable_safety_guard=enable_safety_guard,
+            max_relative_position_error=max_relative_position_error,
+            max_relative_orientation_error=max_relative_orientation_error,
+            auto_graph_reseed_after_failures=auto_graph_reseed_after_failures,
             **kwargs,
         )
