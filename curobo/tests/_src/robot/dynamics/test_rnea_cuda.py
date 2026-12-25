@@ -244,6 +244,137 @@ def prismatic_model(
     return params, device_cfg
 
 
+def test_zmp_rotating_slider(prismatic_model: tuple[KinematicsParams, DeviceCfg]) -> None:
+    """Compare full-tree ZMP to independent link force and moment sums at zero pose."""
+    from curobo._src.robot.dynamics.dynamics_zmp import ZmpDynamics
+    from curobo._src.state.state_joint import JointState
+
+    model, cfg = prismatic_model
+    q = torch.zeros((1, 1, 2), device=cfg.device, dtype=torch.float32)
+    state = JointState(
+        position=q, velocity=q.clone(), acceleration=q.new_tensor([[[2.0, 3.0]]]),
+        joint_names=model.joint_names,
+    )
+    slider_axis = model.joint_map_type[model.joint_map == 1].item()
+    axes = torch.eye(3, device=cfg.device, dtype=torch.float32)
+    alpha = 2 * axes[(slider_axis + 1) % 3]
+    g = 9.81 * axes[2]
+    rotor = q.new_tensor([0.1, 0.2, 0.15])
+    slider = q.new_tensor([0.3, 0.1, 0.45])
+    f1 = 2 * (g + torch.linalg.cross(alpha, rotor))
+    f2 = 1.5 * (g + torch.linalg.cross(alpha, slider) + 3 * axes[slider_axis])
+    moment = torch.linalg.cross(rotor, f1) + torch.linalg.cross(slider, f2)
+    moment += alpha * q.new_tensor([0.3, 0.5, 0.65])
+    # The URDF parser gives the empty fixed base a small mass at the origin.
+    support = f1 + f2 + model.link_masses_com[0, 3] * g
+    expected = torch.stack((-moment[1], moment[0])) / support[2]
+    result = ZmpDynamics(model, 0.0, 1).compute(state)
+    torch.testing.assert_close(result[0, 0], expected, atol=2e-6, rtol=1e-5)
+
+
+def test_zmp_cost_gradients(prismatic_model: tuple[KinematicsParams, DeviceCfg]) -> None:
+    """Check q, qd and qdd gradients on moving joints with overlapping forward graphs."""
+    from curobo._src.robot.dynamics.dynamics_zmp import ZmpDynamics
+    from curobo._src.state.state_joint import JointState
+
+    model, cfg = prismatic_model
+    zmp = ZmpDynamics(model, -0.1, 2)
+    x = torch.tensor(
+        [[[0.4, 0.2]], [[0.9, -0.4]], [[1.2, 0.8]]],
+        device=cfg.device, dtype=torch.float32, requires_grad=True,
+    )
+
+    def loss(data: torch.Tensor) -> torch.Tensor:
+        q, v, a = data.unbind(0)
+        state = JointState(q.unsqueeze(0), velocity=v.unsqueeze(0), acceleration=a.unsqueeze(0))
+        return zmp.compute(state).square().sum()
+
+    value = loss(x)
+    loss(x * 0.7)
+    grad = torch.autograd.grad(value, x)[0]
+    with torch.no_grad():
+        delta = torch.eye(x.numel(), device=cfg.device, dtype=x.dtype).view(-1, *x.shape) * 0.002
+        numeric = torch.stack([(loss(x + d) - loss(x - d)) / 0.004 for d in delta])
+    torch.testing.assert_close(grad.flatten(), numeric, atol=6e-5, rtol=0.003)
+
+
+def test_zmp_sparse_wrench_gradient(prismatic_model: tuple[KinematicsParams, DeviceCfg]) -> None:
+    """Inactive samples in a mixed batch must clear all three gradient outputs."""
+    from curobo._src.robot.dynamics.dynamics_zmp import ZmpDynamics
+    from curobo._src.state.state_joint import JointState
+
+    model, cfg = prismatic_model
+    dynamics = ZmpDynamics(model, 0.0, 0)
+    x = torch.tensor(
+        [[0.4, 0.2], [0.9, -0.4], [1.2, 0.8]], device=cfg.device, dtype=torch.float32,
+    ).requires_grad_()
+
+    def gradient(samples: torch.Tensor, seed: torch.Tensor) -> torch.Tensor:
+        q, v, a = samples.unbind(0)
+        state = JointState(q.unsqueeze(0), velocity=v.unsqueeze(0), acceleration=a.unsqueeze(0))
+        return torch.autograd.grad(dynamics.wrench(state), samples, seed)[0]
+
+    seed = x.new_ones((1, 1, 6))
+    expected = gradient(x[:, None], seed)
+    assert expected.abs().max() > 0
+    seeds = x.new_zeros((1, 17, 6))
+    seeds[:, 1::2] = seed
+    actual = gradient(x[:, None].repeat(1, 17, 1), seeds)
+    assert torch.count_nonzero(actual[:, ::2]) == 0
+    torch.testing.assert_close(actual[:, 1::2], expected.expand(-1, 8, -1))
+
+
+def test_zmp_support_penalty(prismatic_model: tuple[KinematicsParams, DeviceCfg]) -> None:
+    """The active edge penalty supplies a descent direction even with static CoM costs off."""
+    from curobo._src.cost.cost_com_support import ComSupportCost
+    from curobo._src.cost.cost_com_support_cfg import ComSupportCostCfg
+    from curobo._src.state.state_joint import JointState
+
+    model, device = prismatic_model
+    cfg = ComSupportCostCfg(
+        device_cfg=device, weight=0.0, support_bounds=[-1.0, 0.20, -1.0, 0.18],
+        zmp_plane_height=0.0, zmp_weight=100.0, zmp_activation_distance=0.05,
+    )
+    cost = ComSupportCost(cfg, model)
+    q = torch.zeros((1, 1, 2), device=device.device, dtype=torch.float32, requires_grad=True)
+
+    def loss(position: torch.Tensor) -> torch.Tensor:
+        state = JointState.from_position(position)
+        return cost.forward(position, joint_state=state).sum()
+
+    initial = loss(q)
+    grad = torch.autograd.grad(initial, q)[0]
+    assert initial > 0
+    assert loss(q - 0.001 * grad) < initial
+    cost.disable_cost()
+    assert loss(q) == 0
+    cost.enable_cost()
+    torch.testing.assert_close(loss(q), initial)
+
+    graph = torch.cuda.CUDAGraph()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        replay_q = q.detach().clone().requires_grad_()
+        torch.autograd.grad(loss(replay_q), replay_q)
+    with torch.cuda.graph(graph, stream=stream):
+        captured = loss(replay_q)
+        derivative = torch.autograd.grad(captured, replay_q)[0]
+    graph.replay()
+    torch.testing.assert_close(captured, initial)
+    torch.testing.assert_close(derivative, grad)
+    cost.disable_cost()
+    graph.replay()
+    assert captured == 0
+    cost.enable_cost()
+    graph.replay()
+    torch.testing.assert_close(captured, initial)
+    cost.update_support_bounds([-1.0, 1.0, -1.0, 1.0])
+    graph.replay()
+    assert captured == 0
+    assert torch.count_nonzero(derivative) == 0
+
+
 def test_prismatic_coriolis_matches_numpy(
     prismatic_model: tuple[KinematicsParams, DeviceCfg],
 ) -> None:

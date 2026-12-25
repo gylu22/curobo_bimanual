@@ -1018,6 +1018,8 @@ def _validate_native_task_constraints(rollout: Any) -> None:
         if any(enabled(field(criterion, "enforce_path_tolerance", False)) for criterion in criteria):
             raise ValueError("C++ export does not support Python tool-pose path criteria")
         com = field(manager, "com_support_cfg")
+        if enabled(field(com, "zmp_weight", 0)):
+            raise ValueError("C++ export does not support ZMP optimization")
         if com is not None and enabled(field(com, "weight", 0)):
             raise ValueError("C++ export does not support center-of-mass support constraints")
 

@@ -69,6 +69,8 @@ class MotionPlannerCfg:
     always_run_trajopt: bool = True
     run_trajopt_on_graph_seed: bool = True
     enable_trajopt: bool = True
+    #: Require a fixed grasp transform for configurations created by BimanualCarryCfg.
+    require_relative_target: bool = False
 
     @property
     def spline_layout(self) -> SplineLayout:

@@ -15,6 +15,7 @@ import torch
 # CuRobo
 import curobo._src.runtime as curobo_runtime
 from curobo._src.context import get_runtime
+from curobo._src.util.logging import log_and_raise
 from curobo._src.curobolib.backends.cuda_core_backend.dynamics_config import (
     DynamicsKernelCfg,
     DynamicsLaunchCfg,
@@ -400,13 +401,15 @@ def launch_rnea_backward(
     num_original_links: Optional[int] = None,
     project_external_forces: bool = False,
     grad_f_ext: Optional[torch.Tensor] = None,
-):
+    root_wrench: bool = False,
+) -> None:
     """Launch RNEA backward (VJP) kernel using cuda.core runtime compilation.
 
     Computes dL/dq, dL/dqd, dL/dqdd from dL/dtau. Uses forward_cache
     (populated by the forward kernel) for v, a, f and recomputes R, p
     from fixed_transforms + q.
 
+    In root_wrench mode grad_tau is a contiguous [batch_size, 6] wrench gradient.
     When grad_f_ext is provided, also computes dL/df_ext = -f_bar.
 
     Args:
@@ -468,10 +471,13 @@ def launch_rnea_backward(
     all_movable_str = "true" if all_movable else "false"
     direct_joints_str = "true" if direct_joints else "false"
     project_external_forces_str = "true" if project_external_forces and has_f_ext else "false"
+    if root_wrench and grad_tau.shape != (batch_size, 6):
+        log_and_raise("Root wrench gradients require six components per state")
+    root_suffix = ", true" if root_wrench else ""
     kernel_name = (
         f"curobo::dynamics::rnea_backward_kernel"
         f"<{num_links}, {num_dof}, {threads_per_batch}, {has_f_ext_str}, "
-        f"{all_movable_str}, {direct_joints_str}, {project_external_forces_str}>"
+        f"{all_movable_str}, {direct_joints_str}, {project_external_forces_str}{root_suffix}>"
     )
 
     kernel_files = [

@@ -807,7 +807,10 @@ class MotionPlanner:
         self.trajopt_solver = TrajOptSolver(
             self.config.trajopt_solver_config, self.scene_collision_checker
         )
-        self._pose_task_validator = PoseTaskValidator(self.trajopt_solver.metrics_rollout)
+        self._pose_task_validator = PoseTaskValidator(
+            self.trajopt_solver.metrics_rollout,
+            require_relative_target=self.config.require_relative_target,
+        )
         self.graph_planner = None
         self.graph_seed_fitter = _create_graph_seed_fitter(
             self.config,
@@ -940,6 +943,11 @@ class MotionPlanner:
         num_warmup_iterations: int = 10,
         tool_relative_transform_target: Optional[ToolRelativeTransformTarget] = None,
     ) -> bool:
+        if (
+            getattr(self.config, "require_relative_target", False) is True
+            and tool_relative_transform_target is None
+        ):
+            log_and_raise("Carry warmup requires tool_relative_transform_target")
         self._warming_up = True
         num_goalset = self.config.ik_solver_config.max_goalset
         og_exit_early = self.ik_solver.config.exit_early

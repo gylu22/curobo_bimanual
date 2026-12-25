@@ -42,7 +42,8 @@ class BimanualCarryCfg:
     orientation_tolerance: float = 0.02
     #: Enforce forward and inverse relative residuals for reference-hand parity.
     symmetric: bool = True
-    #: Optimizer deadband as a fraction of final acceptance tolerances.
+    #: Deadband fraction for IK, trajectory optimization and MPC tool poses.
+    #: The MPC relative grasp cost corrects continuously down to zero error.
     optimization_tolerance_scale: float = 0.6
     #: Optional independent TCP endpoint tolerance; None follows the scaled position tolerance.
     terminal_position_tolerance: float | None = None
@@ -237,21 +238,42 @@ class BimanualCarryCfg:
             "graph_seed_irls_iterations": 1,
             **planner_options,
         }
-        return MotionPlannerCfg.create(
+        config = MotionPlannerCfg.create(
             robot=robot, ik_optimizer_configs=[ik], trajopt_optimizer_configs=[trajopt],
             metrics_rollout=metrics, graph_planner_rollout=graph, **options,
         )
 
+        config.require_relative_target = True
+        return config
+
     def create_mpc_cfg(
-        self, robot: str | dict[str, Any] | RobotCfg, **mpc_options: Any
+        self,
+        robot: str | dict[str, Any] | RobotCfg,
+        *,
+        zmp_plane_height: float | None = None,
+        zmp_weight: float = 0.0,
+        zmp_activation_distance: float = 0.05,
+        **mpc_options: Any,
     ) -> MPCSolverCfg:
         """Create once, then construct/setup/reuse a standard ModelPredictiveControl solver.
 
         Configures MPC optimization, metrics validation, internal IK, and optional
         RRT graph seeding with matching rigid two-tool relative constraints, path
-        orientation policy, and optional CoM support region.
+        orientation policy, and optional CoM support region. Set zmp_plane_height
+        in planning-frame meters to also check the fixed-base ZMP over each
+        complete candidate. A positive zmp_weight also penalizes proximity to
+        the support edges within zmp_activation_distance meters during optimization.
         """
         self.__post_init__()
+        if not isfinite(zmp_weight) or zmp_weight < 0 or (zmp_weight and zmp_plane_height is None):
+            log_and_raise("Use a finite nonnegative zmp_weight and set zmp_plane_height to activate it")
+        if not isfinite(zmp_activation_distance) or zmp_activation_distance < 0:
+            log_and_raise("zmp_activation_distance must be finite and nonnegative")
+        if zmp_plane_height is not None and (
+            not isfinite(zmp_plane_height) or self._com_region_dict() is None
+            or not mpc_options.get("enable_safety_guard", True)
+        ):
+            log_and_raise("ZMP requires a finite plane height, support region and safety guard")
         owned = {
             "optimizer_configs", "metrics_rollout", "graph_planner_rollout",
             "ik_optimizer_configs", "ik_metrics_rollout",
@@ -287,19 +309,38 @@ class BimanualCarryCfg:
         mpc_opt["rollout"]["cost_cfg"]["tool_pose_cfg"]["weight"] = [1000.0, 150.0]
         for task, weight in ((mpc_opt, [100000.0, 10000.0]), (ik_opt, [10000.0, 1000.0])):
             cost = task["rollout"]["cost_cfg"]
+            # A rigid grasp must not accumulate small tracking errors between
+            # replans. Keep the acceptance thresholds separate from this cost.
+            grasp_scale = 0.0 if task is mpc_opt else self.optimization_tolerance_scale
             cost["tool_relative_transform_cfg"] = self._build_relative_cfg(
-                self.optimization_tolerance_scale, weight, device
+                grasp_scale, weight, device
             )
             cost["tool_pose_cfg"]["tool_pose_criteria"] = self._build_pose_criteria(
                 self.optimization_tolerance_scale, device
             )
+        # Give the servo room to track attitude while avoiding an obstacle.
+        # Scale both the residual and its deadband so correction starts at the
+        # configured angle. Only the MPC path penalty increases (quadratically).
+        path_scale = 4.0
+        for criterion in mpc_opt["rollout"]["cost_cfg"]["tool_pose_cfg"]["tool_pose_criteria"].values():
+            criterion.path_rotation_axis_scale.mul_(path_scale)
+            criterion.path_tolerance[1].mul_(path_scale)
         if region is not None:
+            # Centering accumulates over the full horizon. Keep it secondary to
+            # tracking the IK posture during the approach and after avoidance.
+            mpc_opt["rollout"]["cost_cfg"]["cspace_cfg"]["cspace_non_terminal_weight_factor"] = 0.05
             for task, weight, center_weight in (
-                (mpc_opt, 50000.0, 50.0), (ik_opt, 500000.0, 200.0),
+                (mpc_opt, 50000.0, 0.5), (ik_opt, 500000.0, 200.0),
             ):
                 task["rollout"]["cost_cfg"]["com_support_cfg"] = {
                     **deepcopy(region), "weight": weight, "center_weight": center_weight,
                 }
+
+            if zmp_weight > 0:
+                mpc_opt["rollout"]["cost_cfg"]["com_support_cfg"].update(
+                    zmp_weight=zmp_weight, zmp_plane_height=zmp_plane_height,
+                    zmp_activation_distance=zmp_activation_distance,
+                )
 
         options = {
             "position_tolerance": (
@@ -316,6 +357,10 @@ class BimanualCarryCfg:
             **mpc_options,
         }
         ik_metrics = deepcopy(metrics)
+        # Preserve per-sphere penetration for short-window recovery checks.
+        metrics["rollout"]["constraint_cfg"]["scene_collision_cfg"].update(
+            convert_to_binary=False, sum_distance=False
+        )
         rel_pos_tol = options.get("max_relative_position_error")
         rel_rot_tol = options.get("max_relative_orientation_error")
         if rel_pos_tol is not None or rel_rot_tol is not None:
@@ -331,7 +376,7 @@ class BimanualCarryCfg:
                 ),
                 device_cfg=device,
             )
-        return MPCSolverCfg.create(
+        config = MPCSolverCfg.create(
             robot=robot,
             optimizer_configs=[mpc_opt],
             metrics_rollout=metrics,
@@ -340,3 +385,6 @@ class BimanualCarryCfg:
             ik_metrics_rollout=ik_metrics,
             **options,
         )
+        config.require_relative_target = True
+        config.zmp_plane_height = zmp_plane_height
+        return config

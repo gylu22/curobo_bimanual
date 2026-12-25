@@ -226,7 +226,9 @@ class RobotCostManager:
                     "ComSupportCost requires a transition model with compute_com=True"
                 )
             config.com_support_cfg.initialize_from_transition_model(transition_model)
-            self.register_cost("com_support", ComSupportCost(config.com_support_cfg))
+            self.register_cost(
+                "com_support", ComSupportCost(config.com_support_cfg, robot_model.kinematics_config)
+            )
 
         self._initialized = True
         log_info(f"Initialized {len(self.costs)} costs for robot rollout")
@@ -377,6 +379,7 @@ class RobotCostManager:
                     cost_value = com_support_cost.forward(
                         state.robot_com,
                         tool_poses=state.tool_poses,
+                        joint_state=state.joint_state,
                     )
                     cost_collection.add(cost_value, "com_support")
 

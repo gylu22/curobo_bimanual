@@ -26,7 +26,7 @@ from pathlib import Path
 
 import yaml
 
-from curobo.examples.guides.bimanual_carry_mpc import run_bimanual_carry_mpc
+from curobo.examples.guides.bimanual_carry_mpc import _add_feedback_options, run_bimanual_carry_mpc
 from curobo.examples.reference.gento_luna_bimanual_carry import (
     DEFAULT_GENTO_START_JOINTS,
     GENTO_GRIPPER_IGNORE_LINKS,
@@ -58,6 +58,15 @@ def main() -> None:
         default=root / "custom/config/gento/gento_com_support.yml",
         help="Optional YAML defining support_bounds and margin (meters).",
     )
+    parser.add_argument(
+        "--zmp-plane-height", type=float, default=None,
+        help="Enable full-horizon ZMP checks on this horizontal plane in base_Link (meters).",
+    )
+    parser.add_argument("--zmp-weight", type=float, default=0.0, help="ZMP optimization weight.")
+    parser.add_argument(
+        "--zmp-activation-distance", type=float, default=0.05,
+        help="Start penalizing ZMP proximity this far inside the support boundary (meters).",
+    )
     parser.add_argument("--com", choices=("on", "off"), default="on", help="Enable CoM support region.")
     parser.add_argument(
         "--body-mode", choices=("arms", "whole-body"), default="whole-body",
@@ -73,9 +82,11 @@ def main() -> None:
     parser.add_argument("--warm-iters", type=int, default=50, help="Warm-start L-BFGS iterations (multiple of 25).")
     parser.add_argument("--cold-iters", type=int, default=100, help="Cold-start L-BFGS iterations (multiple of 25).")
     parser.add_argument("--steps", type=int, default=120, help="Headless simulation steps.")
+    parser.add_argument("--stress", action="store_true", help="Simulate two complete blockages.")
     parser.add_argument("--use-graph-seed", action="store_true", help="Enable closed-chain RRT reseed.")
     parser.add_argument("--visualize", action="store_true", help="Open interactive Viser viewer.")
     parser.add_argument("--port", type=int, default=8080, help="Viser server port.")
+    _add_feedback_options(parser)
     args = parser.parse_args()
 
     if not args.robot_config.exists():
@@ -103,13 +114,21 @@ def main() -> None:
         extra_ignore_links=GENTO_GRIPPER_IGNORE_LINKS,
         support_bounds=support_bounds,
         support_margin=support_margin,
+        zmp_plane_height=args.zmp_plane_height,
+        zmp_weight=args.zmp_weight,
+        zmp_activation_distance=args.zmp_activation_distance,
         policy=args.policy,
         attach_box=args.attach_box,
         payload_mass=args.payload_mass,
         optimization_dt=args.dt,
+        solve_timeout_s=None if args.solve_timeout_ms is None else args.solve_timeout_ms / 1000.0,
         warm_iters=args.warm_iters,
         cold_iters=args.cold_iters,
         steps=args.steps,
+        stress=args.stress,
+        feedback_delay_ticks=args.feedback_delay_ticks,
+        feedback_noise_std=args.feedback_noise_std,
+        raw_feedback=args.raw_feedback,
         use_graph_seed=args.use_graph_seed,
         initial_obs_pos=(0.82, 0.0, 1.20),
         goal_offset=(0.0, 0.0, -0.08),

@@ -33,7 +33,7 @@ Key capabilities:
 3. **双臂刚性协同搬运规划（`BimanualCarryCfg`）**
    - 面向任意双臂/人形机器人的 Python 公开 API 静态闭链搬运规划与实时闭链 MPC 避障方案，详见下方介绍与 [快速参考指南](docs/reference/bimanual_carry_guide.md) / [完整设计契约](docs/reference/bimanual_carry_contract.md)。
 4. **实时双臂刚性搬运 MPC 与在线安全守护（`BimanualCarryCfg.create_mpc_cfg()`）**
-   - 将闭链相对位姿约束、路径姿态策略、可选 CoM 支撑区、事务级负载附着与闭链 RRT 重采样完整接入 `ModelPredictiveControl`（`use_cuda_graph=True`），并内置在线安全守护（越界时仅对下发指令执行原地安全保持并保留内部 L-BFGS warm-start 进度、连续失败自动 RRT 重采样、极端发散自动重置）。
+   - 将闭链相对位姿约束、路径姿态策略、可选 CoM 支撑区、事务级负载附着与闭链 RRT 重采样完整接入 `ModelPredictiveControl`（`use_cuda_graph=True`），并内置在线安全守护（越界时复检双臂同步制动轨迹，复检失败时返回空指令并要求控制器接管、连续失败自动 RRT 重采样、极端发散自动重置）。
 
 ### 双臂刚性协同搬运（Bimanual Rigid Carry）
 

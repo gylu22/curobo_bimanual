@@ -197,6 +197,13 @@ class ComSupportCostCfg(BaseCostCfg):
     #: evaluate to strictly ``0.0``.
     center_weight: float = 0.0
 
+    #: Optional fixed-base ZMP edge penalty for trajectory optimization.
+    zmp_weight: float = 0.0
+    #: Height of the horizontal support plane in base coordinates, in meters.
+    zmp_plane_height: Optional[float] = None
+    #: Distance inside the margin-adjusted boundary at which the penalty starts.
+    zmp_activation_distance: float = 0.0
+
     #: Optional tool frame name in which the support region is defined. When ``None``, the
     #: support region is expressed in the robot's planning base frame (``base_link``).
     support_frame: Optional[str] = None
@@ -234,6 +241,14 @@ class ComSupportCostCfg(BaseCostCfg):
             log_and_raise(
                 f"ComSupportCostCfg center_weight must be finite and nonnegative, got {self.center_weight}"
             )
+        if not math.isfinite(self.zmp_weight) or self.zmp_weight < 0:
+            log_and_raise("zmp_weight must be finite and nonnegative")
+        if self.zmp_weight and (
+            self.zmp_plane_height is None or not math.isfinite(self.zmp_plane_height)
+            or not math.isfinite(self.zmp_activation_distance) or self.zmp_activation_distance < 0
+            or self.support_frame is not None or self.convert_to_binary or self.only_terminal_cost
+        ):
+            log_and_raise("ZMP cost requires a horizontal base-frame plane and continuous path cost")
         if self.convert_to_binary and self.center_weight > 0.0:
             log_and_raise(
                 "ComSupportCostCfg cannot combine convert_to_binary=True with center_weight > 0"

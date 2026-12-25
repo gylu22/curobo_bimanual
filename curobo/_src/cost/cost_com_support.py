@@ -13,6 +13,9 @@ import torch
 
 # CuRobo
 from curobo._src.cost.cost_base import BaseCost
+from curobo._src.robot.dynamics.dynamics_zmp import ZmpDynamics, zmp_components
+from curobo._src.robot.types.kinematics_params import KinematicsParams
+from curobo._src.state.state_joint import JointState
 from curobo._src.types.tool_pose import ToolPose
 from curobo._src.util.logging import log_and_raise
 
@@ -28,7 +31,9 @@ class ComSupportCost(BaseCost):
     compatibility and smooth ``C^1`` gradients.
     """
 
-    def __init__(self, config: ComSupportCostCfg) -> None:
+    def __init__(
+        self, config: ComSupportCostCfg, model: Optional[KinematicsParams] = None
+    ) -> None:
         """Initialize fixed GPU half-space buffers from ``config``."""
         self.config: ComSupportCostCfg = config
         if config.edge_normals is None or config.edge_offsets is None or config.resolved_center is None:
@@ -43,33 +48,46 @@ class ComSupportCost(BaseCost):
         self._config_center_weight = self._center_weight.clone()
         self._support_frame_idx = config.support_frame_idx
         self._terminal_mask: Optional[torch.Tensor] = None
+        self._zmp = None
+        self._zmp_weight = None
+        if config.zmp_weight:
+            if model is None:
+                log_and_raise("ZMP cost requires the rollout kinematics model")
+            self._zmp = ZmpDynamics(model, config.zmp_plane_height, 0)
+            self._zmp_weight = config.device_cfg.to_device([config.zmp_weight])
         super().__init__(config)
 
     def _init_post_config(self) -> None:
         """Initialize weight buffers and enabled state."""
         super()._init_post_config()
-        if not self._cost_enabled and float(self._config_center_weight.item()) > 0.0:
+        if self._zmp is not None or float(self._config_center_weight.item()) > 0.0:
             self._cost_enabled = True
+            if self._zmp_weight is not None:
+                self._zmp_weight.fill_(self.config.zmp_weight)
 
     def disable_cost(self) -> None:
-        """Disable both boundary penalty and centering term in-place."""
+        """Disable CoM and ZMP terms in place."""
         if not self._cost_enabled:
             return
         self._weight *= 0.0
         self._center_weight *= 0.0
+        if self._zmp_weight is not None:
+            self._zmp_weight.zero_()
         self._cost_enabled = False
 
     def enable_cost(self) -> None:
-        """Re-enable boundary penalty and centering term in-place."""
+        """Restore configured CoM and ZMP weights in place."""
         if self._cost_enabled:
             return
         self._weight.copy_(self.config.weight)
         self._center_weight.copy_(self._config_center_weight)
+        if self._zmp_weight is not None:
+            self._zmp_weight.fill_(self.config.zmp_weight)
         has_active_weight = (
             float(torch.sum(self._weight).item()) > 0.0
             or float(self._center_weight.item()) > 0.0
         )
-        self._cost_enabled = has_active_weight
+        self._cost_enabled = has_active_weight or self._zmp is not None
 
     def setup_batch_tensors(self, batch_size: int, horizon: int) -> None:
         """Allocate fixed terminal mask buffer when batch size or horizon changes."""
@@ -118,10 +136,23 @@ class ComSupportCost(BaseCost):
         signed_edges = torch.matmul(com_2d, self._normals.T) - self._offsets
         return signed_edges.amax(dim=-1)
 
+    def _zmp_cost(self, state: JointState) -> torch.Tensor:
+        """Squared overturning moments normalized by robot weight, including payload."""
+        wrench = self._zmp.wrench(state)
+        # Multiply the ZMP half-space inequalities by Fz before evaluation.
+        # This stays finite near loss of contact. The guard checks Fz separately.
+        xy_force, fz = zmp_components(wrench, self._zmp.height)
+        offsets = self._offsets - self.config.zmp_activation_distance
+        residual = xy_force @ self._normals.T - fz.unsqueeze(-1) * offsets
+        weight = self._zmp.model.link_masses_com[:, 3].sum() * 9.81
+        violation = residual.clamp_min(0) / weight.clamp_min(1e-6)
+        return self._zmp_weight * violation.square().sum(dim=-1, keepdim=True)
+
     def forward(
         self,
         robot_com: torch.Tensor,
         tool_poses: Optional[ToolPose] = None,
+        joint_state: Optional[JointState] = None,
         **kwargs,
     ) -> torch.Tensor:
         """Evaluate CoM support-region cost with shape ``[batch, horizon, 1]``.
@@ -130,6 +161,7 @@ class ComSupportCost(BaseCost):
             robot_com: Robot center of mass ``[batch, horizon, 4]`` (``x, y, z, mass``)
                 or ``[batch, horizon, 3]``.
             tool_poses: Optional link poses required only when ``support_frame`` is set.
+            joint_state: Ordered q, qd and qdd samples for the optional ZMP cost.
             kwargs: Ignored rollout data accepted for cost-manager compatibility.
 
         Returns:
@@ -159,6 +191,10 @@ class ComSupportCost(BaseCost):
             center_sq = torch.sum(center_delta * center_delta, dim=-1, keepdim=True)
             cost = self._weight * boundary_sq + self._center_weight * center_sq
 
+        if self._zmp is not None and self.enabled:
+            if joint_state is None:
+                log_and_raise("ZMP cost requires joint state samples")
+            cost = cost + self._zmp_cost(joint_state)
         if self._terminal_mask is not None:
             cost = cost * self._terminal_mask
         return cost

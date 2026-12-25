@@ -19,7 +19,8 @@ from curobo._src.util.logging import log_and_raise, log_warn
 class PoseTaskValidator:
     """Reuse isolated cost buffers without disturbing captured solver layouts."""
 
-    def __init__(self, rollout: RobotRollout) -> None:
+    def __init__(self, rollout: RobotRollout, *, require_relative_target: bool = False) -> None:
+        self._require_relative_target = require_relative_target
         self._relative = [
             (cost, ToolRelativeTransformCost(cost.config.clone()))
             for cost in rollout.get_cost_component_by_name("tool_relative_transform")
@@ -47,6 +48,11 @@ class PoseTaskValidator:
         ordinary pose queries retain their existing behavior. Start, goal, goal
         samples let the existing pose kernel check both boundaries as path states.
         """
+        if self._require_relative_target:
+            if target is None:
+                log_and_raise("Bimanual carry requires tool_relative_transform_target")
+            if current_state.joint_names != kinematics.joint_names:
+                log_and_raise("Carry start joint_names must match the robot joint order")
         relative = [
             (source, check)
             for source, check in self._relative

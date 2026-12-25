@@ -58,7 +58,7 @@ def test_export_rejects_symmetric_relative_constraints() -> None:
 
 
 @pytest.mark.parametrize("role", ["cost_cfg", "constraint_cfg", "convergence_cfg", "hybrid_cost_constraint_cfg"])
-@pytest.mark.parametrize("feature", ["relative", "relative_soft", "pose_path", "com"])
+@pytest.mark.parametrize("feature", ["relative", "relative_soft", "pose_path", "com", "zmp"])
 @pytest.mark.parametrize("builder", ["ik", "trajopt", "rrt"])
 def test_export_rejects_unrepresented_transport_features(
     role: str, feature: str, builder: str
@@ -73,6 +73,8 @@ def test_export_rejects_unrepresented_transport_features(
         manager = {"tool_pose_cfg": {"tool_pose_criteria": {
             "tool": {"enforce_path_tolerance": True},
         }}}
+    elif feature == "zmp":
+        manager = {"com_support_cfg": {"weight": [0.0], "zmp_weight": 1.0}}
     else:
         manager = {"com_support_cfg": {"weight": torch.ones(1, dtype=torch.float32)}}
     rollout = SimpleNamespace(**{role: SimpleNamespace(**manager)})

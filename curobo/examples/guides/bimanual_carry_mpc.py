@@ -15,6 +15,9 @@ Example usage::
     # Headless with geometry-only attached box and upright policy
     python -m curobo.examples.guides.bimanual_carry_mpc --attach-box --policy upright
 
+    # Two complete blockages during the obstacle sweep, followed by recovery
+    python -m curobo.examples.guides.bimanual_carry_mpc --attach-box --stress
+
     # Interactive Viser viewer with draggable goal & moving obstacle gizmos
     python -m curobo.examples.guides.bimanual_carry_mpc --attach-box --visualize
 """
@@ -45,10 +48,14 @@ from curobo.examples.guides.bimanual_carry import (
     load_robot_config_dict,
     reserve_attachment_link,
 )
-from curobo.model_predictive_control import BimanualCarryCfg, ModelPredictiveControl
+from curobo.model_predictive_control import (
+    BimanualCarryCfg,
+    ModelPredictiveControl,
+    MPCFailureReason,
+)
 from curobo.scene import Cuboid, Scene
 from curobo.servo import JointTargetServo
-from curobo.types import JointState, Pose, ToolRelativeTransformTarget
+from curobo.types import GoalToolPose, JointState, Pose, ToolPose, ToolRelativeTransformTarget
 from curobo.viewer import ViserVisualizer
 
 DEFAULT_UR_BOX_DIMS = (0.08, 0.20, 0.06)
@@ -88,26 +95,104 @@ def _strip_virtual_box_for_viz(robot_cfg: dict[str, Any]) -> dict[str, Any]:
     return viz_cfg
 
 
+def _set_carry_goal(
+    mpc: ModelPredictiveControl, goal: GoalToolPose, current: JointState
+) -> None:
+    """Seed a changed goal from feedback, retaining Cartesian tracking if IK fails."""
+    if mpc.graph_planner is not None:
+        mpc.update_goal_tool_poses_with_graph_seed(goal, current_state=current)
+    else:
+        mpc.update_current_state(current)
+        if not mpc.update_goal_tool_poses(goal):
+            mpc.update_goal_tool_poses(goal, run_ik=False)
+
+
+def _command_tracking_errors(
+    planned: ToolPose, executed: ToolPose, grasp: ToolRelativeTransformTarget, start: int,
+) -> torch.Tensor:
+    """Compare a single carry command with all corresponding servo samples.
+
+    Returns peak planned and executed grasp errors, their tracking difference
+    (all in meters in the reference tool frame), and executed rotation error (rad).
+    """
+    window = slice(start, start + executed.horizon)
+    # Treat individual ticks as batch entries to evaluate both traces in one FK frame.
+    poses = ToolPose(
+        executed.tool_frames,
+        torch.cat((planned.position[:, window], executed.position), dim=1).transpose(0, 1),
+        torch.cat((planned.quaternion[:, window], executed.quaternion), dim=1).transpose(0, 1),
+    )
+    relative = ToolRelativeTransformTarget.from_tool_pose(poses, grasp.reference_tool_frame)
+    predicted, actual = relative.position.chunk(2)
+    q = relative.quaternion[executed.horizon:]
+    chord = torch.minimum((q - grasp.quaternion).norm(dim=-1), (q + grasp.quaternion).norm(dim=-1))
+    return torch.stack((
+        (predicted - grasp.position).norm(dim=-1).amax(),
+        (actual - grasp.position).norm(dim=-1).amax(),
+        (actual - predicted).norm(dim=-1).amax(),
+        4.0 * torch.asin((0.5 * chord.amax()).clamp_max(1.0)),
+    ))
+
+
+def _carry_feedback(
+    samples: JointState, targets: torch.Tensor, noise: torch.Tensor, dt: float,
+    delay_ticks: int, *, raw: bool,
+) -> JointState:
+    """Estimate the current state from delayed servo telemetry [batch, ticks, dof].
+
+    Position measurements are noisy. Velocity and acceleration are assumed accurate
+    at the packet timestamp. Only issued velocity targets cover the missing ticks.
+    """
+    received = samples.position.shape[1] - delay_ticks
+    positions = samples.position[:, :received] + noise[:, :received]
+    velocities = samples.velocity[:, :received]
+    velocity = velocities[:, -1]
+    acceleration = samples.acceleration[:, received - 1]
+    if raw:
+        return _make_state(positions[:, -1], samples.joint_names, velocity, acceleration)
+
+    # The servo updates position using the velocity at the end of each tick.
+    displacement = (velocities * dt).cumsum(dim=1)
+    position = (positions + (displacement[:, -1:] - displacement)).mean(dim=1)
+    for target in targets[:, received:].unbind(dim=1):
+        acceleration = (target - velocity) / dt
+        velocity = target
+        position = position + dt * velocity
+    return _make_state(position, samples.joint_names, velocity, acceleration)
+
+
 def _step_state_from_result(
     result: Any,
     joint_names: list[str],
     current: JointState,
     servo: JointTargetServo,
+    samples: Optional[JointState] = None,
+    sent_velocity: Optional[torch.Tensor] = None,
 ) -> JointState:
     """Advance closed-loop state through JointTargetServo to respect physical limits."""
     seq = result.action_sequence
     if seq is None or seq.position.shape[1] == 0:
         return current
-    pos = seq.position[:, -1, :].clone()
-    vel = seq.velocity[:, -1, :].clone() if seq.velocity is not None else torch.zeros_like(pos)
-    acc = (
-        seq.acceleration[:, -1, :].clone()
-        if seq.acceleration is not None
-        else torch.zeros_like(pos)
-    )
-    target = _make_state(pos, joint_names, vel, acc)
-    servo.set_target(target)
-    return servo.step(current)
+    # The servo integrates a constant velocity over each tick. Average the
+    # interval endpoints, anchoring the first interval at measured velocity.
+    # Preserve the independently validated stop profile, including zero speed.
+    velocity = seq.velocity
+    if not result.deceleration_triggered:
+        previous = torch.cat((current.velocity[:, None], velocity[:, :-1]), dim=1)
+        velocity = 0.5 * (previous + velocity)
+    if sent_velocity is not None:
+        sent_velocity.copy_(velocity)
+    for index in range(seq.position.shape[1]):
+        target = _make_state(seq.position[:, index], joint_names, velocity[:, index])
+        servo.set_target(target)
+        current = servo.step(current)
+        if samples is not None:
+            samples.position[:, index].copy_(current.position)
+            samples.velocity[:, index].copy_(current.velocity)
+            samples.acceleration[:, index].copy_(current.acceleration)
+    # Feed back measured q, v and a. The servo's backward difference jerk
+    # describes the previous tick and must not be extrapolated over the next knot.
+    return _make_state(current.position, joint_names, current.velocity, current.acceleration)
 
 
 def run_bimanual_carry_mpc(
@@ -120,13 +205,21 @@ def run_bimanual_carry_mpc(
     extra_ignore_links: Sequence[str] = (),
     support_bounds: Optional[tuple[float, float, float, float]] = None,
     support_margin: float = 0.0,
+    zmp_plane_height: Optional[float] = None,
+    zmp_weight: float = 0.0,
+    zmp_activation_distance: float = 0.05,
     policy: str = "hold",
     attach_box: bool = False,
     payload_mass: float = 0.0,
     optimization_dt: float = 0.025,
+    solve_timeout_s: Optional[float] = None,
     warm_iters: int = 50,
     cold_iters: int = 100,
     steps: int = 120,
+    stress: bool = False,
+    feedback_delay_ticks: int = 0,
+    feedback_noise_std: float = 0.0,
+    raw_feedback: bool = False,
     use_graph_seed: bool = False,
     initial_obs_pos: Optional[tuple[float, float, float]] = None,
     goal_offset: tuple[float, float, float] = (0.0, 0.0, -0.10),
@@ -134,6 +227,17 @@ def run_bimanual_carry_mpc(
     port: int = 8080,
 ) -> None:
     """Run headless or interactive Viser bimanual carry MPC with a moving obstacle."""
+    if not math.isfinite(payload_mass) or payload_mass < 0 or (payload_mass and not attach_box):
+        raise ValueError("Use a finite nonnegative payload mass and attach the box for nonzero mass")
+    if stress and (visualize or steps < 35):
+        raise ValueError("Stress mode requires headless operation and at least 35 steps")
+    interpolation_steps = 4
+    if not isinstance(feedback_delay_ticks, int) or not 0 <= feedback_delay_ticks < interpolation_steps:
+        raise ValueError("Feedback delay must be 0 to 3 servo ticks")
+    if not math.isfinite(feedback_noise_std) or feedback_noise_std < 0:
+        raise ValueError("Feedback noise standard deviation must be finite and nonnegative")
+    if visualize and (feedback_delay_ticks or feedback_noise_std or raw_feedback):
+        raise ValueError("Feedback perturbations require headless operation")
     ref = reference_frame or tool_frames[0]
     fol = next(name for name in tool_frames if name != ref)
     is_default_ur = robot == DEFAULT_UR_ROBOT and set(tool_frames) == set(DEFAULT_UR_TOOL_FRAMES)
@@ -173,6 +277,11 @@ def run_bimanual_carry_mpc(
         ]
     )
 
+    if stress:
+        scene.cuboid.append(
+            Cuboid(name="blocker", dims=[0.6, 0.8, 0.6], pose=[3, 0, 1, 1, 0, 0, 0])
+        )
+
     carry_cfg = BimanualCarryCfg(
         tool_frames=tool_frames,
         reference_tool_frame=ref,
@@ -184,11 +293,15 @@ def run_bimanual_carry_mpc(
         support_margin=support_margin,
     )
     mpc_cfg = carry_cfg.create_mpc_cfg(
+        zmp_plane_height=zmp_plane_height,
+        zmp_weight=zmp_weight,
+        zmp_activation_distance=zmp_activation_distance,
         robot=deepcopy(robot_cfg),
         scene_model=scene,
         collision_cache={"cuboid": 4},
         optimization_dt=optimization_dt,
-        interpolation_steps=4,
+        solve_timeout_s=solve_timeout_s,
+        interpolation_steps=interpolation_steps,
         warm_start_optimization_num_iters=warm_iters,
         cold_start_optimization_num_iters=cold_iters,
         use_graph_seed=use_graph_seed,
@@ -251,13 +364,13 @@ def run_bimanual_carry_mpc(
             ref_goal_pose.position[:, 1] += float(goal_offset[1])
             ref_goal_pose.position[:, 2] += float(goal_offset[2])
             goal = relation.goal_from_reference_pose(ref_goal_pose)
-            if use_graph_seed:
-                mpc.update_goal_tool_poses_with_graph_seed(goal, current_state=start)
-            else:
-                mpc.update_goal_tool_poses(goal, run_ik=False)
+            _set_carry_goal(mpc, goal, start)
 
             if not visualize:
-                _run_headless_loop(mpc, start, relation, ref, obs_start, steps)
+                _run_headless_loop(
+                    mpc, start, relation, ref, goal, obs_start, steps, stress,
+                    support_bounds, support_margin, feedback_delay_ticks, feedback_noise_std, raw_feedback,
+                )
             else:
                 _run_interactive_viser(
                     mpc=mpc,
@@ -284,25 +397,116 @@ def _run_headless_loop(
     start: JointState,
     relation: ToolRelativeTransformTarget,
     ref: str,
+    goal: GoalToolPose,
     initial_obs_pos: Sequence[float],
     steps: int,
+    stress: bool,
+    support_bounds: Optional[tuple[float, float, float, float]],
+    support_margin: float,
+    feedback_delay_ticks: int,
+    feedback_noise_std: float,
+    raw_feedback: bool,
 ) -> None:
     """Run a timed headless MPC loop with a sweeping obstacle cuboid."""
     servo = JointTargetServo(
         joint_limits=mpc.kinematics.get_joint_limits(),
         servo_dt_s=mpc.config.optimization_dt,
+        kp=0.0,
+        kd=0.0,
     )
     current = start.clone()
     servo.reset(current)
-    # Warm up one step before timing.
+    ordered_goal = goal.reorder_links(mpc.tool_frames)
+    goal_position = ordered_goal.position[..., 0, :]
+    ref_index = mpc.tool_frames.index(ref)
+    hold_goal = ordered_goal.quaternion[:, :, ref_index, 0]
+    peak_hold = start.position.new_zeros(())
+    samples = _make_state(
+        start.position.new_empty((1, mpc.interpolation_steps, len(mpc.joint_names))),
+        mpc.joint_names,
+    )
+    sent_velocity = None
+    if feedback_delay_ticks or feedback_noise_std:
+        sent_velocity = torch.zeros_like(samples.position)
+        generator = torch.Generator(device=start.position.device).manual_seed(42)
+        noise = torch.empty_like(samples.position)
+        peak_feedback = start.position.new_zeros(())
+    peak_tracking = start.position.new_zeros(4)
+    command_start = mpc.trajectory_execution_manager.command_start_idx
+    if support_bounds is not None:
+        min_zmp = start.position.new_full((2,), float("inf"))
+        lower = start.position.new_tensor(support_bounds[::2]) + support_margin
+        upper = start.position.new_tensor(support_bounds[1::2]) - support_margin
+        min_clearance = start.position.new_full((2,), float("inf"))
+
+    def advance(result: Any, measured: JointState) -> tuple[JointState, ToolPose, torch.Tensor]:
+        """Monitor all predicted and executed samples, including the warmup move."""
+        feedback = _step_state_from_result(
+            result, mpc.joint_names, measured, servo, samples, sent_velocity,
+        )
+        state = mpc.compute_kinematics(samples)
+        tracking = _command_tracking_errors(
+            result.robot_state_sequence.tool_poses, state.tool_poses, relation, command_start,
+        )
+        peak_tracking.copy_(torch.maximum(peak_tracking, tracking))
+        task = result.pose_task_metrics
+        if task is not None and task.path_rotation_modes[ref_index] == "hold":
+            # Shortest quaternion chord over every servo tick, including warmup.
+            q = state.tool_poses.quaternion[:, :, ref_index]
+            chord = torch.minimum((q - hold_goal).norm(dim=-1), (q + hold_goal).norm(dim=-1))
+            angle = 4.0 * torch.asin((0.5 * chord).clamp_max(1.0))
+            peak_hold.copy_(torch.maximum(peak_hold, angle.amax()))
+        if support_bounds is None:
+            return feedback, state.tool_poses, tracking
+        xy = state.robot_com[..., :2]
+        executed = torch.minimum(xy - lower, upper - xy).amin()
+        predicted = result.com_support_clearance.amin()
+        min_clearance.copy_(torch.minimum(min_clearance, torch.stack((predicted, executed))))
+        if result.zmp_support_clearance is not None:
+            zmp = mpc.compute_zmp(samples)
+            actual = torch.minimum(zmp - lower, upper - zmp).amin()
+            margins = torch.stack((result.zmp_support_clearance.amin(), actual))
+            min_zmp.copy_(torch.minimum(min_zmp, margins))
+            if not bool((min_zmp >= 0).all()):
+                raise RuntimeError("ZMP support check failed during simulation")
+        if not bool((min_clearance >= 0).all()):
+            raise RuntimeError("CoM support check failed during simulation")
+        return feedback, state.tool_poses, tracking
+
+    # A cold solve can capture CUDA graphs. Discard a late result and retry once
+    # from the unchanged, stationary simulation state with the same deadline.
     res = mpc.optimize_action_sequence(current)
-    current = _step_state_from_result(res, mpc.joint_names, current, servo)
+    if res.failure_reasons == MPCFailureReason.TIMEOUT:
+        print(f"Warmup timeout at {res.total_time * 1000:.2f} ms. Retrying from rest.")
+        res = mpc.optimize_action_sequence(current)
+    if not res.command_valid:
+        print(f"Warmup stopped after {res.total_time * 1000:.2f} ms ({res.failure_reasons.name}).")
+        return
+    if support_bounds is not None:
+        x, y, _, mass = res.robot_state_sequence.robot_com[0, 0].tolist()
+        print(
+            f"CoM | dof={len(mpc.joint_names)} | total_mass={mass:.3f} kg | "
+            f"initial_xy=({1000*x:.3f}, {1000*y:.3f}) mm"
+        )
+    current, _, _ = advance(res, current)
+    if sent_velocity is not None:
+        # Warm the feedback kernels without consuming a noise sample or executing motion.
+        _carry_feedback(
+            samples, sent_velocity, torch.zeros_like(noise), servo.servo_dt_s,
+            feedback_delay_ticks, raw=raw_feedback,
+        )
     torch.cuda.synchronize()
 
     step_times_ms: list[float] = []
-    max_exec_rel_pos_mm = 0.0
-    max_exec_rel_rot_deg = 0.0
+    latency_by_state: dict[str, list[float]] = {}
     decel_steps = 0
+    stopped = False
+    stops = recoveries = blocked_commands = blocked_reseeds = 0
+    timeouts = longest_timeout_streak = dispatch_timeouts = 0
+    if stress:
+        center = mpc.compute_kinematics(start).tool_poses.position.mean(dim=2).reshape(3)
+        blocked_pose = Pose.from_list([*center.tolist(), 1, 0, 0, 0], device_cfg=mpc.device_cfg)
+        clear_pose = Pose.from_list([3, 0, 1, 1, 0, 0, 0], device_cfg=mpc.device_cfg)
 
     for step in range(steps):
         phase = 2.0 * math.pi * (step / max(1, steps))
@@ -315,23 +519,71 @@ def _run_headless_loop(
             "dynamic_obstacle",
             Pose.from_list([*obs_pos, 1.0, 0.0, 0.0, 0.0], device_cfg=mpc.device_cfg),
         )
+        blocked = stress and (5 <= step < 20 or 27 <= step < 34)
+        if stress:
+            mpc.scene_collision_checker.update_obstacle_pose(
+                "blocker", blocked_pose if blocked else clear_pose
+            )
+        # Keep the local servo and FK diagnostics on the simulated plant state.
+        # A confirmed independent stop supplies fresh stationary feedback.
+        if sent_velocity is not None:
+            noise.normal_(0.0, feedback_noise_std, generator=generator)
         t0 = time.perf_counter()
-        result = mpc.optimize_action_sequence(current)
+        observation = current
+        if sent_velocity is not None and not stopped:
+            observation = _carry_feedback(
+                samples, sent_velocity, noise, servo.servo_dt_s, feedback_delay_ticks,
+                raw=raw_feedback,
+            )
+        result = mpc.optimize_action_sequence(observation)
         torch.cuda.synchronize()
-        step_times_ms.append((time.perf_counter() - t0) * 1000.0)
+        elapsed = time.perf_counter() - t0
+        step_times_ms.append(elapsed * 1000.0)
+        dispatch_late = (
+            result.command_valid and mpc.config.solve_timeout_s is not None
+            and elapsed > mpc.config.solve_timeout_s
+        )
+        if dispatch_late:
+            dispatch_timeouts += 1
+        if stress:
+            phase_name = result.status.value
+            if result.stop_required or dispatch_late:
+                phase_name = "stopped" if stopped else "stop_entry"
+            latency_by_state.setdefault(phase_name, []).append(step_times_ms[-1])
+        if sent_velocity is not None and not stopped:
+            error = (observation.position - current.position).abs().amax()
+            peak_feedback.copy_(torch.maximum(peak_feedback, error))
+        if result.failure_reasons & MPCFailureReason.TIMEOUT:
+            timeouts += 1
+            longest_timeout_streak = max(longest_timeout_streak, result.consecutive_timeouts)
+        if blocked and result.graph_reseed_triggered:
+            blocked_reseeds += 1
+        if not result.command_valid or dispatch_late:
+            if not stress:
+                reason = "DISPATCH_TIMEOUT" if dispatch_late else result.failure_reasons.name
+                print(f"Step {step} stopped ({reason}).")
+                return
+            # Simulate an independent stop and fresh stationary feedback. Never
+            # send a rejected command or reset the solver during the blockage.
+            if not stopped:
+                stops += 1
+                current = _make_state(current.position.clone(), mpc.joint_names)
+                servo.reset(current)
+                stopped = True
+            continue
+        if blocked:
+            blocked_commands += 1
+        if stopped and not result.deceleration_triggered:
+            recoveries += 1
+            stopped = False
         if result.deceleration_triggered:
             decel_steps += 1
 
-        current = _step_state_from_result(result, mpc.joint_names, current, servo)
-        exec_tools = mpc.compute_kinematics(current).tool_poses
-        exec_rel = ToolRelativeTransformTarget.from_tool_pose(exec_tools, ref)
-        exec_pos_mm = float(torch.linalg.norm(exec_rel.position - relation.position).item()) * 1000.0
-        q_dot = float(torch.abs((exec_rel.quaternion * relation.quaternion).sum(dim=-1)).clamp(max=1.0).min().item())
-        exec_rot_deg = math.degrees(2.0 * math.acos(q_dot))
-        max_exec_rel_pos_mm = max(max_exec_rel_pos_mm, exec_pos_mm)
-        max_exec_rel_rot_deg = max(max_exec_rel_rot_deg, exec_rot_deg)
-
+        current, exec_tools, tracking = advance(result, current)
         if (step + 1) % 30 == 0 or step == steps - 1:
+            exec_pos_mm = tracking[1].item() * 1000.0
+            max_exec_rel_pos_mm = peak_tracking[1].item() * 1000.0
+            exec_goal_mm = (exec_tools.position[:, -1:] - goal_position).norm(dim=-1).max().item() * 1000
             pos_err_mm = (
                 float(result.pose_task_metrics.terminal_position_error.max().item()) * 1000.0
                 if result.pose_task_metrics is not None
@@ -340,11 +592,61 @@ def _run_headless_loop(
             )
             print(
                 f"  step {step + 1:3d}/{steps} | solve={step_times_ms[-1]:5.2f} ms | "
-                f"term_pos_err={pos_err_mm:6.2f} mm | exec_rel_pos={exec_pos_mm:5.2f} mm | "
+                f"exec_goal_err={exec_goal_mm:.3f} mm | term_pos_err={pos_err_mm:6.2f} mm | exec_rel_pos={exec_pos_mm:5.2f} mm | "
                 f"peak_exec_rel={max_exec_rel_pos_mm:5.2f} mm | decel={decel_steps}"
             )
 
+    if support_bounds is not None:
+        predicted_mm, executed_mm = (min_clearance * 1000).tolist()
+        print(
+            f"CoM | horizon={mpc.horizon} | min_predicted={predicted_mm:.3f} mm | "
+            f"min_executed={executed_mm:.3f} mm"
+        )
+        if res.zmp_support_clearance is not None:
+            predicted_mm, executed_mm = (min_zmp * 1000).tolist()
+            print(
+                f"ZMP | min_predicted={predicted_mm:.3f} mm | min_executed={executed_mm:.3f} mm"
+            )
+    task = res.pose_task_metrics
+    if task is not None and task.path_rotation_modes[ref_index] == "hold":
+        print(f"Hold | peak_executed={peak_hold.item():.6f} rad")
+    planned, executed, gap, rotation = peak_tracking.tolist()
+    max_exec_rel_pos_mm = executed * 1000.0
+    max_exec_rel_rot_deg = math.degrees(rotation)
+    print(
+        f"Grasp | peak_command={planned * 1000:.3f} mm | "
+        f"peak_executed={max_exec_rel_pos_mm:.3f} mm | peak_tracking_error={gap * 1000:.3f} mm"
+    )
+    if sent_velocity is not None:
+        mode = "raw" if raw_feedback else "compensated"
+        print(
+            f"Feedback | mode={mode} | delay={feedback_delay_ticks * servo.servo_dt_s * 1000:.2f} ms "
+            f"| noise_std={feedback_noise_std:g} | peak_joint_error={peak_feedback.item():.7f}"
+        )
+    if mpc.config.solve_timeout_s is not None:
+        print(
+            f"Deadline | limit_ms={1000 * mpc.config.solve_timeout_s:.2f} "
+            f"| timeouts={timeouts} | longest_timeout_streak={longest_timeout_streak} "
+            f"| dispatch_timeouts={dispatch_timeouts}"
+        )
     med_ms = float(np.median(step_times_ms))
+    if stress:
+        # Compare wall time to one servo tick. This diagnostic never gates commands.
+        budget_ms = servo.servo_dt_s * 1000.0
+        for name, times in latency_by_state.items():
+            over = sum(elapsed > budget_ms for elapsed in times)
+            print(
+                f"Latency | {name} | n={len(times)} | median={np.median(times):.2f} ms "
+                f"| worst={max(times):.2f} ms | over_budget={over} | budget_ms={budget_ms:.2f}"
+            )
+        p95, p99 = np.percentile(step_times_ms, [95, 99])
+        print(
+            f"stops={stops} recoveries={recoveries} blocked_commands={blocked_commands} "
+            f"blocked_reseeds={blocked_reseeds} p95={p95:.2f} ms p99={p99:.2f} ms worst={max(step_times_ms):.2f} ms"
+        )
+        if stopped:
+            print("Simulation ended while stopped.")
+            return
     print(
         f"[DONE] {steps} MPC steps | median={med_ms:.2f} ms ({1000.0 / max(med_ms, 1e-3):.1f} Hz) | "
         f"peak_exec_rel_pos={max_exec_rel_pos_mm:.3f} mm | peak_exec_rel_rot={max_exec_rel_rot_deg:.3f} deg | "
@@ -438,7 +740,8 @@ def _run_interactive_viser(
     with server.gui.add_folder("Bimanual Carry MPC"):
         running = server.gui.add_checkbox("Run MPC", initial_value=True)
         guard_toggle = server.gui.add_checkbox(
-            "Safety Guard", initial_value=bool(mpc.config.enable_safety_guard)
+            "Safety Guard", initial_value=bool(mpc.config.enable_safety_guard),
+            disabled=mpc.config.zmp_plane_height is not None,
         )
         reset_btn = server.gui.add_button("Reset Robot & Targets")
         status_md = server.gui.add_markdown("Initializing...")
@@ -446,12 +749,16 @@ def _run_interactive_viser(
     servo = JointTargetServo(
         joint_limits=mpc.kinematics.get_joint_limits(),
         servo_dt_s=mpc.config.optimization_dt,
+        kp=0.0,
+        kd=0.0,
     )
     current = start.clone()
     servo.reset(current)
     state = {"reset": False}
+    stopped = False
     last_obs_p: Optional[tuple[float, float, float]] = None
-    last_goal_vec: Optional[tuple[float, ...]] = None
+    last_goal_vec: Optional[tuple[float, ...]] = (*goal_pos0, *goal_quat0)
+    ref_target = initial_ref_goal
     viewer_joint_names = list(viz._viser_joint_names)
     viewer_index_map = [
         (viewer_joint_names.index(name), i)
@@ -479,6 +786,7 @@ def _run_interactive_viser(
         while True:
             if state["reset"]:
                 state["reset"] = False
+                stopped = False
                 current = start.clone()
                 servo.reset(current)
                 mpc.reset_robot(current)
@@ -504,14 +812,36 @@ def _run_interactive_viser(
             if last_goal_vec is None or any(abs(a - b) > 1e-4 for a, b in zip(goal_vec, last_goal_vec)):
                 last_goal_vec = goal_vec
                 ref_target = Pose.from_list(list(goal_vec), device_cfg=mpc.device_cfg)
-                mpc.update_goal_tool_poses(relation.goal_from_reference_pose(ref_target), run_ik=False)
+                try:
+                    _set_carry_goal(mpc, relation.goal_from_reference_pose(ref_target), current)
+                except ValueError as error:
+                    running.value = False
+                    status_md.content = f"Goal rejected: {error}"
+                    continue
 
+            if stopped and not guard_toggle.value:
+                status_md.content = "STOP: re-enable the safety guard to resume."
+                time.sleep(0.05)
+                continue
             mpc.config.enable_safety_guard = bool(guard_toggle.value)
             if running.value:
                 t0 = time.perf_counter()
                 result = mpc.optimize_action_sequence(current)
                 torch.cuda.synchronize()
-                step_ms = (time.perf_counter() - t0) * 1000.0
+                elapsed = time.perf_counter() - t0
+                step_ms = elapsed * 1000.0
+                timeout = mpc.config.solve_timeout_s
+                if not result.command_valid or (timeout is not None and elapsed > timeout):
+                    if not stopped:
+                        # This viewer simulates an independent stop at the last pose.
+                        current = _make_state(current.position.clone(), mpc.joint_names)
+                        servo.reset(current)
+                        stopped = True
+                    reason = "DISPATCH_TIMEOUT" if result.command_valid else result.failure_reasons.name
+                    status_md.content = f"STOP ({reason}). Uncheck Run MPC to pause."
+                    time.sleep(0.1)
+                    continue
+                stopped = False
                 current = _step_state_from_result(result, mpc.joint_names, current, servo)
 
                 display_q.copy_(base_display_q)
@@ -540,7 +870,15 @@ def _run_interactive_viser(
                         (support_bounds[3] - support_margin) - cy,
                     )
                     com_sphere.position = (cx, cy, 0.012)
-                    com_line = f"\n- **CoM clearance**: `{clear_m * 1000.0:.1f} mm`"
+                    predicted_mm = result.com_support_clearance.amin().item() * 1000
+                    com_line = (
+                        f"\n- **CoM clearance**: `{clear_m * 1000.0:.1f} mm`"
+                        f"\n- **Min predicted clearance**: `{predicted_mm:.1f} mm`"
+                    )
+
+                if result.zmp_support_clearance is not None:
+                    zmp_mm = result.zmp_support_clearance.amin().item() * 1000
+                    com_line += f"\n- **Min predicted ZMP clearance**: `{zmp_mm:.1f} mm`"
 
                 rel_p = rel_r = 0.0
                 if result.pose_task_metrics is not None:
@@ -551,12 +889,8 @@ def _run_interactive_viser(
                     rel_r = math.degrees(
                         float(result.pose_task_metrics.max_relative_rotation_error.max().item())
                     )
-                goal_mm = (
-                    float(result.pose_task_metrics.terminal_position_error.max().item()) * 1000.0
-                    if result.pose_task_metrics is not None
-                    and result.pose_task_metrics.terminal_position_error is not None
-                    else 0.0
-                )
+                executed = kin_now.tool_poses.get_link_pose(ref).position
+                goal_mm = (executed - ref_target.position).norm(dim=-1).max().item() * 1000
                 guard_label = (
                     "RRT-RESEED"
                     if result.graph_reseed_triggered
@@ -568,7 +902,7 @@ def _run_interactive_viser(
                     f"- **Step**: `{step_ms:.1f} ms` (`{1000.0 / max(step_ms, 1e-3):.1f} Hz`)\n"
                     f"- **Relative pos err**: `{rel_p:.2f} mm`\n"
                     f"- **Relative rot err**: `{rel_r:.2f} deg`\n"
-                    f"- **Goal pos err**: `{goal_mm:.2f} mm`\n"
+                    f"- **Executed reference TCP error**: `{goal_mm:.2f} mm`\n"
                     f"- **Feasible**: `{bool(result.success.all())}` | **Guard**: `{guard_label}`"
                     f"{com_line}"
                 )
@@ -577,6 +911,26 @@ def _run_interactive_viser(
         pass
     finally:
         server.stop()
+
+
+def _add_feedback_options(parser: argparse.ArgumentParser) -> None:
+    """Add solve deadlines and feedback options to both carry examples."""
+    parser.add_argument(
+        "--solve-timeout-ms", type=float, default=None,
+        help="Reject late MPC commands, including warmup, after this many milliseconds.",
+    )
+    parser.add_argument(
+        "--feedback-delay-ticks", type=int, default=0, choices=range(4),
+        help="Delay MPC feedback by 0 to 3 servo ticks.",
+    )
+    parser.add_argument(
+        "--feedback-noise-std", type=float, default=0.0,
+        help="Gaussian joint position noise standard deviation in joint units (seed 42).",
+    )
+    parser.add_argument(
+        "--raw-feedback", action="store_true",
+        help="Use the latest received sample without filtering or delay compensation.",
+    )
 
 
 def main() -> None:
@@ -594,6 +948,10 @@ def main() -> None:
     parser.add_argument("--dt", type=float, default=0.025, help="MPC optimization_dt in seconds.")
     parser.add_argument("--warm-iters", type=int, default=50, help="Warm-start L-BFGS iterations.")
     parser.add_argument("--cold-iters", type=int, default=100, help="Cold-start L-BFGS iterations.")
+    parser.add_argument(
+        "--stress", action="store_true",
+        help="Headless simulation with two sudden blockages and independent stops (120 steps).",
+    )
     parser.add_argument("--steps", type=int, default=120, help="Headless simulation steps.")
     parser.add_argument(
         "--use-graph-seed", action="store_true", help="Initialize MPC goal with closed-chain RRT."
@@ -608,6 +966,7 @@ def main() -> None:
     )
     parser.add_argument("--visualize", action="store_true", help="Open interactive Viser viewer.")
     parser.add_argument("--port", type=int, default=8080, help="Viser server port.")
+    _add_feedback_options(parser)
     args = parser.parse_args()
 
     start_joints = None
@@ -630,9 +989,14 @@ def main() -> None:
         attach_box=args.attach_box,
         payload_mass=args.payload_mass,
         optimization_dt=args.dt,
+        solve_timeout_s=None if args.solve_timeout_ms is None else args.solve_timeout_ms / 1000.0,
         warm_iters=args.warm_iters,
         cold_iters=args.cold_iters,
         steps=args.steps,
+        stress=args.stress,
+        feedback_delay_ticks=args.feedback_delay_ticks,
+        feedback_noise_std=args.feedback_noise_std,
+        raw_feedback=args.raw_feedback,
         use_graph_seed=args.use_graph_seed,
         visualize=args.visualize,
         port=args.port,

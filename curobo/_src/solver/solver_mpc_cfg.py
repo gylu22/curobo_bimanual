@@ -63,13 +63,9 @@ class MPCSolverCfg:
     self_collision_check: bool = True
 
     # MPC-specific
-    #: Number of interpolation sub-steps between each optimizer knot.
-    #: Determines the command rate: ``command_dt = optimization_dt /
-    #: interpolation_steps``.
+    #: Samples per optimizer knot. Knot spacing is interpolation_steps * optimization_dt.
     interpolation_steps: int = 4
-    #: Time step (seconds) between optimizer knot points. Together with
-    #: :attr:`interpolation_steps`, determines the overall planning
-    #: horizon and command rate.
+    #: Time between consecutive command samples, in seconds.
     optimization_dt: float = 0.02
     #: Number of optimizer iterations when the MPC loop is warm-started
     #: (i.e. after the first solve). Fewer iterations are needed since
@@ -104,6 +100,13 @@ class MPCSolverCfg:
     max_relative_orientation_error: Optional[float] = None
     #: Trigger an automatic RRT graph reseed after this many consecutive guard failures (0 disables).
     auto_graph_reseed_after_failures: int = 0
+    #: Require a fixed grasp transform for configurations created by BimanualCarryCfg.
+    require_relative_target: bool = False
+    #: Optional horizontal support-plane height in base coordinates (meters).
+    zmp_plane_height: Optional[float] = None
+
+    #: Optional wall-clock limit in seconds per command request, including GPU completion.
+    solve_timeout_s: Optional[float] = None
 
     # Convenience accessors into core_cfg
     @property
@@ -194,6 +197,7 @@ class MPCSolverCfg:
         max_relative_position_error: Optional[float] = None,
         max_relative_orientation_error: Optional[float] = None,
         auto_graph_reseed_after_failures: int = 0,
+        solve_timeout_s: Optional[float] = None,
         **kwargs,
     ) -> MPCSolverCfg:
         """Create MPCSolverCfg from flexible inputs.
@@ -226,6 +230,8 @@ class MPCSolverCfg:
             transition_model_config_instance_type: Transition model config class.
             cost_manager_config_instance_type: Cost manager config class.
             optimization_dt: Optimization time step.
+            solve_timeout_s: Reject commands completing after this many seconds.
+                None disables the deadline. This does not preempt GPU work.
             interpolation_steps: Number of interpolation steps.
             use_deceleration_on_failure: Whether to use deceleration on failure.
             deceleration_time: Deceleration time (auto-calculated if None).
@@ -254,6 +260,14 @@ class MPCSolverCfg:
         Returns:
             Configured MPCSolverCfg instance.
         """
+        for name, value in (("optimization_dt", optimization_dt),
+                            ("max_deceleration_time", max_deceleration_time),
+                            ("solve_timeout_s", solve_timeout_s),
+                            ("deceleration_time", deceleration_time)):
+            if value is None and name in ("deceleration_time", "solve_timeout_s"):
+                continue
+            if not math.isfinite(value) or value <= 0:
+                log_and_raise(f"{name} must be finite and positive")
         if interpolation_steps != 4:
             log_and_raise(
                 "Interpolation steps must be 4 for MPC. Other values lead to"
@@ -365,6 +379,7 @@ class MPCSolverCfg:
             ik_optimizer_configs=ik_optimizer_configs,
             ik_metrics_rollout=ik_metrics_rollout,
             enable_safety_guard=enable_safety_guard,
+            solve_timeout_s=solve_timeout_s,
             max_relative_position_error=max_relative_position_error,
             max_relative_orientation_error=max_relative_orientation_error,
             auto_graph_reseed_after_failures=auto_graph_reseed_after_failures,

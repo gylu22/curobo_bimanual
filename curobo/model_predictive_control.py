@@ -32,6 +32,9 @@ Example:
         while not done:
             current_state = get_robot_state()
             result = mpc.optimize_action_sequence(current_state)
+            if not result.command_valid:
+                robot.stop()
+                break
             for action in result.action_sequence:
                 robot.execute(action)
 
@@ -41,11 +44,15 @@ from curobo._src.motion.motion_bimanual_carry_cfg import BimanualCarryCfg
 from curobo._src.solver.solver_mpc import MPCSolver as ModelPredictiveControl
 from curobo._src.solver.solver_mpc_cfg import MPCSolverCfg as ModelPredictiveControlCfg
 from curobo._src.solver.solver_mpc_result import (
+    MPCFailureReason,
+    MPCStatus,
     MPCSolverResult as ModelPredictiveControlResult,
 )
 
 __all__ = [
     "BimanualCarryCfg",
+    "MPCFailureReason",
+    "MPCStatus",
     "ModelPredictiveControl",
     "ModelPredictiveControlCfg",
     "ModelPredictiveControlResult",

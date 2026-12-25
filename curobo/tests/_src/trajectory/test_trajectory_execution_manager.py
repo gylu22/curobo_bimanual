@@ -221,6 +221,17 @@ class TestTrajectoryExecutionManager:
         # since rolling doesn't change anything with a single element
         assert torch.allclose(action_buffer, action_trajectory)
 
+    @pytest.mark.parametrize("steps", [1, 2, 8])
+    def test_shift_owns_seed(self, execution_manager: TrajectoryExecutionManager, steps: int) -> None:
+        """Optimizer updates must never overwrite the previous action buffer."""
+        actions = torch.arange(steps * 6, dtype=torch.float32).view(2, steps, 3)
+        previous = actions.clone()
+        execution_manager.update_action_buffer(actions)
+        seed = execution_manager.get_shifteaction_dim_buffer()
+        torch.testing.assert_close(seed, torch.cat((previous[:, 1:], previous[:, -1:]), dim=1))
+        seed.zero_()
+        torch.testing.assert_close(actions, previous)
+
     def test_get_action_buffer_two_steps(
         self, execution_manager, state_trajectory, action_trajectory_two_steps
     ):

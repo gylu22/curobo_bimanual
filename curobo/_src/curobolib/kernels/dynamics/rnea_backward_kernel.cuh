@@ -69,7 +69,8 @@ template<
     bool HAS_EXTERNAL_FORCES = false,
     bool ALL_MOVABLE = false,
     bool DIRECT_JOINTS = false,
-    bool PROJECT_EXTERNAL_FORCES = false>
+    bool PROJECT_EXTERNAL_FORCES = false,
+    bool ROOT_WRENCH = false>
 __global__ void rnea_backward_kernel(
     float * __restrict__ grad_q,
     float * __restrict__ grad_qd,
@@ -182,6 +183,19 @@ __global__ void rnea_backward_kernel(
     }
     __syncthreads();
 
+    // Inactive ZMP penalties have an exactly zero wrench adjoint. All workers
+    // of a sample read the same seed and leave together after the block barrier.
+    // Gradient outputs have already been cleared, including for reused buffers.
+    if constexpr (ROOT_WRENCH) {
+        if (!active) return;
+        bool zero_seed = true;
+        #pragma unroll
+        for (int i = 0; i < 6; ++i) {
+            zero_seed &= grad_tau[batch * 6 + i] == 0.0f;
+        }
+        if (zero_seed) return;
+    }
+
     // ==================================================================
     // Load forward intermediates (v, a, f) from cache into shared memory.
     // Replaces Phase 1 (forward recomputation); data saved by forward kernel.
@@ -229,15 +243,23 @@ __global__ void rnea_backward_kernel(
                     // Initialize f_bar[k]
                     float fbar_k[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
-                    // adj of τ = S^T · f → f_bar += S · τ_bar
+                    // The fixed-base wrench VJP seeds the root directly. The input
+                    // then holds six moment/force components per batch, not joint torques.
                     float multiplier = 1.0f;
+                    if constexpr (ROOT_WRENCH) {
+                        if (is_root) {
+                            for (int i = 0; i < 6; ++i) fbar_k[i] = grad_tau[batch * 6 + i];
+                        }
+                    }
                     if (ALL_MOVABLE || (j_type != FIXED && j_idx >= 0)) {
                         const float2 j_off = DIRECT_JOINTS
                             ? make_float2(1.0f, 0.0f)
                             : *(const float2 *)&joint_offset_map[k * 2];
                         multiplier = j_off.x;
                         const int s_idx = get_s_index(j_type);
-                        fbar_k[s_idx] += multiplier * grad_tau[q_base + j_idx];
+                        if constexpr (!ROOT_WRENCH) {
+                            fbar_k[s_idx] += multiplier * grad_tau[q_base + j_idx];
+                        }
                     }
 
                     // adj of f[parent] += X^T · f → f_bar[k] += X · f_bar[parent]

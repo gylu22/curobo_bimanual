@@ -3,14 +3,19 @@
 #
 """Unit tests for MPCSolver class."""
 
+# Standard Library
+from unittest.mock import patch
+
 # Third Party
 import pytest
 import torch
 
 # CuRobo
+from curobo._src import runtime
+from curobo._src.rollout.metrics import RolloutMetrics
 from curobo._src.solver.solver_mpc import MPCSolver
 from curobo._src.solver.solver_mpc_cfg import MPCSolverCfg
-from curobo._src.solver.solver_mpc_result import MPCSolverResult
+from curobo._src.solver.solver_mpc_result import MPCFailureReason, MPCSolverResult, MPCStatus
 from curobo._src.state.state_joint import JointState
 from curobo._src.types.device_cfg import DeviceCfg
 from curobo._src.types.pose import Pose
@@ -240,6 +245,69 @@ class TestMPCSolverOptimization:
         assert isinstance(result, MPCSolverResult)
         assert result.action_sequence is not None
         assert result.solve_time >= 0
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+    @pytest.mark.parametrize("timers", [True, False])
+    def test_deadline_rejects_stale_commands(
+        self, setup_solver: tuple[MPCSolver, JointState], timers: bool,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A late cached tick and a late solve both require an independent stop."""
+        solver, state = setup_solver
+        monkeypatch.setattr(runtime, "cuda_event_timers", timers)
+        monkeypatch.setattr(solver.config, "solve_timeout_s", 0.01)
+        with patch("curobo._src.solver.solver_mpc.time") as clock:
+            clock.perf_counter.side_effect = [
+                1.0, 1.005, 1.02, 1.035, 1.04, 1.06, 1.07, 1.075,
+                2.0, 2.005, 2.029, 2.031,
+            ]
+            assert solver.optimize_next_action(state).command_valid
+            with patch.object(solver.optimizer, "optimize") as optimize:
+                late = solver.optimize_next_action(state)
+                optimize.assert_not_called()
+            assert late.total_time == pytest.approx(0.015)
+            assert late.next_action is None and late.consecutive_timeouts == 1
+            assert not solver.trajectory_execution_manager.has_valid_next_command()
+            repeated = solver.optimize_action_sequence(state)
+            assert repeated.action_sequence is None and repeated.clone().consecutive_timeouts == 2
+            for result in (late, repeated):
+                assert result.status == MPCStatus.STOP_REQUIRED and result.stop_required
+                assert not result.command_valid and not result.success.any()
+                assert not result.feasible.any() and result.action_buffer is None
+                assert result.failure_reasons == MPCFailureReason.TIMEOUT
+            resumed = solver.optimize_next_action(state)
+            assert resumed.status == MPCStatus.RECOVERING and resumed.command_valid
+            assert resumed.consecutive_timeouts == 0
+            assert resumed.failure_reasons == MPCFailureReason.NONE
+            # A long pause must force a new solve instead of returning an old sample.
+            with patch.object(solver.optimizer, "optimize", wraps=solver.optimizer.optimize) as solve:
+                assert solver.optimize_next_action(state).command_valid
+                solve.assert_called_once()
+            # This call took only 2 ms but crossed the cached sample's absolute deadline.
+            stale = solver.optimize_next_action(state)
+            assert stale.failure_reasons == MPCFailureReason.TIMEOUT and not stale.command_valid
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+    def test_reject_nonfinite_rollout(
+        self, setup_solver: tuple[MPCSolver, JointState]
+    ) -> None:
+        """An invalid sample cannot be delivered or reused without a carry guard."""
+        solver, state = setup_solver
+        rollout = solver.metrics_rollout
+        original = rollout.compute_metrics_from_action
+
+        def inject_nan(actions: torch.Tensor) -> RolloutMetrics:
+            metrics = original(actions)
+            start = solver.trajectory_execution_manager.command_start_idx
+            metrics.state.joint_state.velocity[:, start, 0] = torch.nan
+            return metrics
+
+        with patch.object(rollout, "compute_metrics_from_action", side_effect=inject_nan):
+            result = solver.optimize_action_sequence(state)
+        assert result.status == MPCStatus.STOP_REQUIRED and not result.command_valid
+        assert result.failure_reasons == MPCFailureReason.INVALID_STATE
+        resumed = solver.optimize_next_action(state)
+        assert resumed.status == MPCStatus.RECOVERING and resumed.command_valid
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
     def test_optimize_action_sequence_returns_valiaction_dims(self, setup_solver):

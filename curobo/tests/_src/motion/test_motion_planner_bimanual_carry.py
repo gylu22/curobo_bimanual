@@ -137,6 +137,8 @@ def test_public_carry_planner_reuses_graph_and_final_acceptance(
             for pose in goals.values():
                 pose.position = pose.position.clone()
                 pose.position[:, 2] += height
+            with pytest.raises(ValueError, match="tool_relative_transform_target"):
+                planner.plan_pose(GoalToolPose.from_poses(goals), start)
             result = planner.plan_pose(
                 GoalToolPose.from_poses(goals), start,
                 tool_relative_transform_target=relation, max_attempts=2,

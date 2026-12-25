@@ -81,13 +81,17 @@ class TrajectoryExecutionManager:
         self._current_metrics = metrics
         self._current_command_idx = 0
 
+    def invalidate_commands(self) -> None:
+        """Discard executable samples while retaining the warm-start seed and shift."""
+        self._current_joint_state_trajectory = None
+
     def get_next_command(self) -> JointState:
         """Get the next command from the current state trajectory.
 
         Returns:
             Next command. Shape: (batch_size, action_dim).
         """
-        if not self.has_valiaction_dim_buffer():
+        if self._current_joint_state_trajectory is None or not self.has_valiaction_dim_buffer():
             log_and_raise("No valid action buffer, call update_action_trajectory first")
         horizon_index = self.command_start_idx + self._current_command_idx
         next_command = get_joint_state_at_horizon_index(
@@ -102,7 +106,7 @@ class TrajectoryExecutionManager:
         Returns:
             Action sequence. Shape: (batch_size, interpolation_steps, action_dim).
         """
-        if not self.has_valiaction_dim_buffer():
+        if self._current_joint_state_trajectory is None or not self.has_valiaction_dim_buffer():
             log_and_raise("No valid action buffer, call update_action_trajectory first")
         action_sequence = trim_joint_state_trajectory(
             self._current_joint_state_trajectory,
@@ -117,7 +121,7 @@ class TrajectoryExecutionManager:
         Returns:
             True if the next command is valid, False otherwise.
         """
-        if not self.has_valiaction_dim_buffer():
+        if self._current_joint_state_trajectory is None or not self.has_valiaction_dim_buffer():
             return False
         elif self._current_command_idx >= self.interpolation_steps:
             return False
@@ -164,14 +168,10 @@ class TrajectoryExecutionManager:
         action_index = self._current_command_idx // self.interpolation_steps
         if action_index >= self._current_action_trajectory.shape[1]:
             log_and_raise("Action index out of bounds, call update_action_trajectory first")
-        action_buffer = self._current_action_trajectory.clone()
-
-        # Only roll and repeat the last action if there's more than one action
-        if action_buffer.shape[-2] > 1:
-            action_buffer = action_buffer.roll(-1, dims=-2)
-            action_buffer[..., -1:, :] = action_buffer[..., -2:-1, :]
-        action_buffer = action_buffer
-        return action_buffer
+        # Concatenation owns the seed even for a single knot. The optimizer
+        # can modify it without writing into the previous command buffer.
+        actions = self._current_action_trajectory
+        return torch.cat((actions[..., 1:, :], actions[..., -1:, :]), dim=-2)
 
     def update_action_buffer(self, action_buffer: torch.Tensor):
         """Update the action buffer.

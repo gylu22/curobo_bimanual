@@ -9,7 +9,7 @@ import math
 import pytest
 import torch
 
-from curobo._src.solver.metrics_pose_task import compute_pose_task_metrics
+from curobo._src.solver.metrics_pose_task import RelativeErrorGraph, compute_pose_task_metrics
 from curobo._src.solver.solver_trajopt_result import TrajOptSolverResult
 from curobo.types import (
     DeviceCfg,
@@ -157,6 +157,30 @@ def test_seed_selection_clone_and_batch_copy_keep_corresponding_metrics() -> Non
     assert (cloned.max_relative_position_error == 10).all()
 
 
+@pytest.mark.parametrize("steps", [1, 3, 4])
+def test_uniform_mpc_window_matches_per_lane_counts(steps: int) -> None:
+    """A shared prefix must ignore padding and select the same terminal poses."""
+    args = _task()
+    args.update(
+        goal_tool_poses=GoalToolPose(
+            ["ref", "other"], torch.zeros(1, 1, 2, 1, 3),
+            torch.tensor([1.0, 0.0, 0.0, 0.0]).repeat(1, 1, 2, 1, 1),
+        ),
+        tool_pose_criteria={"ref": ToolPoseCriteria.hold_orientation(
+            orientation_tolerance=0.02, device_cfg=DeviceCfg(device=torch.device("cpu")),
+        )},
+        valid_steps=torch.full((1, 2), steps, dtype=torch.int32),
+    )
+    expected = compute_pose_task_metrics(**args)
+    args["valid_steps"] = steps
+    actual = compute_pose_task_metrics(**args)
+    for field in (
+        "valid_steps", "max_relative_position_error", "max_relative_rotation_error",
+        "max_path_rotation_error", "terminal_position_error", "terminal_rotation_error",
+    ):
+        torch.testing.assert_close(getattr(actual, field), getattr(expected, field))
+
+
 def test_expanded_constant_goal_is_a_hold_policy() -> None:
     arguments = _task()
     arguments.update(
@@ -252,3 +276,32 @@ def test_symmetric_metrics_include_reverse_error_and_preserve_policy() -> None:
     incompatible.relative_symmetric=False
     with pytest.raises(ValueError,match='policies'):
         summary.copy_at_batch_indices(incompatible,torch.tensor([True]))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_relative_graph_replays_fresh_targets_routes_and_fk() -> None:
+    """A prefix check and full result share a graph but own independent reductions."""
+    args = _task()
+    poses = args["tool_poses"]
+    target = args["relative_target"]
+    args["tool_poses"] = ToolPose(poses.tool_frames, poses.position.cuda(), poses.quaternion.cuda())
+    args["relative_target"] = ToolRelativeTransformTarget(
+        "ref", target.tool_frames, target.position.cuda().repeat(2, 1, 1),
+        target.quaternion.cuda().repeat(2, 1, 1),
+    )
+    routes = args["relative_target_indices"].cuda()
+    args["relative_target_indices"] = routes
+    args["relative_symmetric"] = True
+    graph = RelativeErrorGraph()
+    first = compute_pose_task_metrics(**args, relative_graph=graph)
+    saved = first.clone()
+    args["relative_target"].position[1, 1, 0] += 0.1
+    routes[1] = 1
+    args["tool_poses"].quaternion[1, 3, 1] = 0
+    for count in (2, 4):
+        args["valid_steps"] = torch.tensor([3, count], device="cuda")
+        expected = compute_pose_task_metrics(**args)
+        actual = compute_pose_task_metrics(**args, relative_graph=graph)
+        for field in ("max_relative_position_error", "max_relative_rotation_error"):
+            torch.testing.assert_close(getattr(actual, field), getattr(expected, field))
+            torch.testing.assert_close(getattr(first, field), getattr(saved, field))
